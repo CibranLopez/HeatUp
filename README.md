@@ -77,6 +77,27 @@ rows = generate_and_screen({"Ba": 1, "Ti": 1, "O": 3}, n=50, method="pyxtal", ou
 # method="matgen" -> MatterGen CLI (cfg.generation.matgen_*), or register_generator("mine", fn)
 ```
 
+## Free energy by thermodynamic integration (`TI`, `TI_quantum`)
+
+Exact classical G(T) of the potential, no phonon picture (imaginary harmonic branches, strong anharmonicity and mobile
+ions are fine). Two pieces, both automatic:
+
+1. step `frenkel_ladd` (`ti/frenkel_ladd.json`): NPT at `ti.T_ref` -> mean cell; NVT -> mean positions and one spring per
+   species; switch the potential into an Einstein crystal and back (Langevin BAOAB) -> G(T_ref).
+2. the NPT `md` runs (the same runs as diffusion and VDOS) give H(T); Gibbs-Helmholtz integration from T_ref gives G(T).
+
+```python
+from heatup.analyze.ti import ladder
+cfg.terms.vibrational = "TI"                  # or "TI_quantum" (+ harmonic zero-point correction)
+cfg.ti.T_ref = 300.0                          # structure must hold, no hopping (checked; metastable is fine)
+cfg.plan.md_temperatures = ladder(T_max=1500, dT=100)     # targets AND competitors; must cover cfg.hull.temperatures
+```
+
+Checks reported as flags: atoms leaving their sites at T_ref (anchor invalid -> the phase leaves the hull with the
+reason), symmetry of the averaged structure, forward/backward dissipation, steep H(T) (possible first-order transition
+on the path). For a phase that cannot be anchored at low T (e.g. cubic HfO2), anchor a neighbouring phase and cross the
+transition. Code: `heatup/compute/ti.py`, `heatup/analyze/ti.py`; settings `cfg.ti`.
+
 ## Modules
 
 `config` `constants` `paths` `structure` `calculator` `manifest` `runtime` - infrastructure ·

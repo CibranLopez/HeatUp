@@ -543,6 +543,9 @@ def free_energy(phase_dir, temperatures, model: str | None = None) -> dict:
             bad = T_arr[~np.asarray(q.get("valid", []), bool)] if len(T_arr) else []
             if len(bad):
                 flags.append(f"quasi-harmonic equilibrium volume leaves the sampled range above {bad.min():g} K")
+        if str(vib).lower() in ("ti", "ti_quantum"):
+            from heatup.analyze import ti as _ti
+            flags.extend(_ti.flags(phase, np.asarray(temperatures, float), model=str(vib)))
         if vib == "anharmonic":
             warn, spread = anharmonic_consistency(phase, np.asarray(temperatures, float))
             if warn:

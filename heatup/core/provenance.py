@@ -60,6 +60,13 @@ KINDS: dict[str, dict] = {
         statistics="quantum (Bose-Einstein occupations in the scattering rates)", thermal_expansion=False,
         role="DIAGNOSTIC (gamma/nu, kappa_RTA): never a gate and never a free-energy term; a free-energy correction "
              "needs fc4 (not implemented)"),
+    "thermodynamic_integration": dict(
+        file="ti/frenkel_ladd.json", family="thermodynamic integration",
+        force_constants="none: Einstein-crystal reference (one spring per species) for the Frenkel-Ladd anchor",
+        anharmonicity="exact for the potential (classical nuclei); no phonon picture",
+        cell="NPT mean cell at ti.T_ref (anchor); the NPT MD cells along the temperature ladder",
+        frequencies="none", statistics="classical (TI_quantum adds the harmonic F_Q - F_cl)", thermal_expansion=True,
+        role="vibrational free energy (models TI, TI_quantum): G(T_ref) here, G(T) by Gibbs-Helmholtz over md/<T>K"),
 }
 
 #: names used by earlier versions -> the current ones (migration and readers of old files)

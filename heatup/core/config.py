@@ -27,7 +27,7 @@ Who owns which section (the three notebooks)
 ============  ==========================================================  =========
 notebook      sections                                                    stored in
 ============  ==========================================================  =========
-1 prepare     ``relax elastic harmonic quasiharmonic perturbative md``    ``plan.json`` of every phase
+1 prepare     ``relax elastic harmonic quasiharmonic perturbative md ti`` ``plan.json`` of every phase
               ``vibrational terms plan phases generation``
 2 compute     ``calc`` (MLIP, device) ``run``                             manifests / ``energy.json``
 3 analyze     ``analysis gates hull`` (+ ``terms`` / ``vibrational`` as prepared)  reports
@@ -241,6 +241,48 @@ class MDCfg(Frozen):
     max_atoms: int | None = 1500
     min_cell_floor_A: float | None = 12.0
     seed: int = 12345
+
+
+@dc.dataclass
+class TiCfg(Frozen):
+    """THERMODYNAMIC INTEGRATION (vibrational models ``TI`` / ``TI_quantum``; step ``frenkel_ladd``,
+    ``heatup.compute.ti`` and ``heatup.analyze.ti``).  The anchor G(T_ref) comes from Frenkel-Ladd switching; G(T) from
+    the NPT ``md`` runs (Gibbs-Helmholtz), so plan MD temperatures from T_ref to the top of the hull grid
+    (``heatup.analyze.ti.ladder``).  Pressure: ``md.pressure_GPa``.  Costs (potential calls) ~ npt + equil +
+    n_repeats * (switch_equil + 2 switch) steps; validate ``switch_steps`` once per material family (doubling it should
+    change G by < ~1 meV/atom)."""
+    #: anchor temperature (K): the structure must hold and no atom may hop (checked); metastable phases are fine
+    T_ref: float = 300.0
+    #: None -> ``md.timestep_fs``
+    timestep_fs: float | None = None
+    #: Langevin time constant of the atoms (fs); the cell's is 20x this (LangevinBAOAB default)
+    T_tau_fs: float = 100.0
+    #: NPT keeps the cell shape (volume only).  False: fully variable cell
+    hydrostatic: bool = False
+    npt_steps: int = 20_000
+    equil_steps: int = 10_000
+    sample_stride: int = 5
+    switch_equil_steps: int = 5_000
+    switch_steps: int = 30_000
+    spring_equil_steps: int = 5_000
+    n_repeats: int = 1
+    #: supercell, same rule as ``md`` (the anchor needs no 25 A cell: 15 A is plenty for G)
+    supercell: tuple | None = None
+    min_cell_A: float | None = 15.0
+    max_atoms: int | None = 1000
+    min_cell_floor_A: float | None = 10.0
+    seed: int = 2024
+    record_stride: int = 10
+    #: analysis (not part of the step's fingerprint).  H(T) between the nodes: "linear" (exact for the data, keeps
+    #: transitions sharp) or "poly" (least-squares polynomial of ``h_poly_degree``: averages the statistical noise of
+    #: short runs, but smooths a transition away - the C_p flags are always computed on the raw nodes)
+    h_fit: str = "linear"
+    h_poly_degree: int = 3
+    max_drift_A: float = 0.5
+    max_dissipation_meV: float = 1.0
+    cp_jump_factor: float = 2.0
+    symprec_avg: float = 0.15
+    quantum_warning_K: float | None = 300.0
 
 
 GATES = ("mechanical", "structural_transition", "vibrational", "thermodynamic")   # the one definition
@@ -578,6 +620,7 @@ class Config(Settings):
     perturbative: PerturbativeCfg = dc.field(default_factory=PerturbativeCfg)
     elastic: ElasticCfg = dc.field(default_factory=ElasticCfg)
     md: MDCfg = dc.field(default_factory=MDCfg)
+    ti: TiCfg = dc.field(default_factory=TiCfg)
     plan: PlanCfg = dc.field(default_factory=PlanCfg)
     analysis: AnalysisCfg = dc.field(default_factory=AnalysisCfg)
     gates: GateCfg = dc.field(default_factory=GateCfg)

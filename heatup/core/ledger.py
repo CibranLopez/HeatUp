@@ -94,6 +94,12 @@ STEPS: dict[str, Step] = {s.name: s for s in [
          ("perturbative.json",), _CONTCAR, needs=("relax",), tier=2, sections=("harmonic", "perturbative")),
     Step("md", "heatup.compute.md:run_md", lambda p, T: p.md_run(T), ("output.traj", "md.json"),
          _CONTCAR, needs=("relax",), tier=2, sections=("md",), per_T=True, partial=("output.traj",)),
+    Step("frenkel_ladd", "heatup.compute.ti:run_frenkel_ladd", lambda p, T: p.ti_dir, ("frenkel_ladd.json",),
+         _CONTCAR, needs=("relax",), tier=2,
+         keys=("ti.T_ref", "ti.timestep_fs", "ti.T_tau_fs", "ti.hydrostatic", "ti.npt_steps", "ti.equil_steps",
+               "ti.sample_stride", "ti.switch_equil_steps", "ti.switch_steps", "ti.spring_equil_steps", "ti.n_repeats",
+               "ti.supercell", "ti.min_cell_A", "ti.max_atoms", "ti.min_cell_floor_A", "ti.seed", "md.timestep_fs",
+               "md.pressure_GPa")),
     # analysis of a finished MD run (calculator-free; run by notebook 3, one manifest each)
     Step("mdstats", "heatup.analyze.trajectory:run_mdstats", lambda p, T: p.md_run(T), ("mdstats.json",),
          _MD_SOURCE, needs=("md",), tier=3, calc=False, per_T=True, group="analysis",
@@ -114,7 +120,8 @@ LEVEL_STEPS = {"harmonic": "harmonic", "quasiharmonic": "quasiharmonic", "anharm
 GATE_STEPS = {"mechanical": ("elastic",), "structural_transition": ("md",), "thermodynamic": ()}
 #: the hull's evidence per vibrational model (``cfg.terms.vibrational``), for the target AND every competing phase
 THERMO_STEPS = {False: (), "zpe": ("harmonic",), "harmonic": ("harmonic",), "quasiharmonic": ("quasiharmonic",),
-                "anharmonic": ("md",)}
+                "anharmonic": ("md",), "ti": ("md", "frenkel_ladd"),
+                "ti_quantum": ("harmonic", "md", "frenkel_ladd")}
 
 
 def vibrational_steps(sources=None) -> tuple:

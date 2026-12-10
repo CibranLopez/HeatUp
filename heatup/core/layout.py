@@ -194,6 +194,11 @@ class PhaseDir:
         return os.path.join(self.md_dir, f"{int(round(T))}K")
 
     @property
+    def ti_dir(self) -> str:
+        """``ti/``: Frenkel-Ladd anchor of the thermodynamic-integration free energy (step ``frenkel_ladd``)."""
+        return self.join("ti")
+
+    @property
     def stability_dir(self) -> str:
         return self.join("stability")
 

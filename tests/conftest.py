@@ -6,7 +6,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from heatup import cfg  # noqa: E402
-from heatup.config import reset  # noqa: E402
+from heatup.core.config import reset  # noqa: E402
 
 
 def pytest_configure(config):

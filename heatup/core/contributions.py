@@ -4,7 +4,7 @@
 
 Every term is a row of ``TERMS`` with a handful of selectable MODELS.  The selection is one string per term::
 
-    cfg.terms.vibrational     = "quasiharmonic"  # False | "ZPE" | "harmonic" | "quasiharmonic" | "anharmonic"
+    cfg.terms.vibrational     = "quasiharmonic"  # False | "ZPE" | "harmonic" | "quasiharmonic" | "anharmonic" | "TI" | "TI_quantum"
     cfg.terms.electronic      = False            # False | "dos"
     cfg.terms.magnetic        = False            # False | "ihj"
     cfg.terms.configurational = "ideal"          # False | "ideal" | "enumerated" | "monte_carlo"
@@ -112,6 +112,15 @@ TERMS: dict[str, Term] = {t.key: t for t in [
               settings=("md", "analysis"), status="experimental",
               doc="effective-harmonic F_vib from the MD velocity spectra (phonons from MD); NOT validated: VACF bias, "
                   "finite q-mesh, no explicit anharmonic term (see analyze.terms)"),
+        Model("TI", "heatup.analyze.ti:f_vib_ti", "F_vib[TI]", steps=("md", "frenkel_ladd"),
+              settings=("ti", "md", "analysis"), status="experimental",
+              doc="thermodynamic integration: Frenkel-Ladd anchor at ti.T_ref + Gibbs-Helmholtz over the NPT MD runs; "
+                  "exact CLASSICAL G of the potential (any anharmonicity, imaginary harmonic modes, mobile ions); MD "
+                  "temperatures must cover the hull grid (heatup.analyze.ti.ladder)"),
+        Model("TI_quantum", "heatup.analyze.ti:f_vib_ti_quantum", "F_vib[TI+quantum]",
+              steps=("harmonic", "md", "frenkel_ladd"), settings=("ti", "md", "analysis", "harmonic"),
+              status="experimental",
+              doc="TI plus the harmonic quantum correction F_Q - F_cl (zero-point energy); needs real harmonic modes"),
     ), "The nuclear free energy: ONE model per phase; they approximate the same quantity and replace each other."),
 
     Term("electronic", "Electronic excitations (Mermin)", False, (
