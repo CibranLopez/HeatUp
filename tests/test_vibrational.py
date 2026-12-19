@@ -100,7 +100,7 @@ def test_terms_names_and_legacy_aliases():
     cfg.terms.vibrational = "QHA"                                 # old name still read
     assert contributions.resolve()["vibrational"] == "quasiharmonic"
     cfg.terms.vibrational = "VDOS"
-    assert contributions.resolve()["vibrational"] == "anharmonic"
+    assert contributions.resolve()["vibrational"] == "H-TS"       # MD phonons: entropy only, never the harmonic free energy
 
 
 def test_every_level_keeps_its_files_in_its_own_phonons_folder(tmp_path):

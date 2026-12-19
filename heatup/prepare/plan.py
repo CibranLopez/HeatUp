@@ -81,7 +81,7 @@ def make_task_folders(phase_dir, plan: ledger.Plan) -> list[str]:
         planned.add((step, int(round(T)) if T is not None else None))
         made.append(d)
     if "md" in plan.steps and plan.md_temperatures_K and (
-            "anharmonic" in plan.options.get("vibrational.sources", []) or plan.options.get("terms.vibrational") == "anharmonic"):
+            "anharmonic" in plan.options.get("vibrational.sources", []) or str(plan.options.get("terms.vibrational")).lower() in ("h-ts", "anharmonic")):
         from heatup.analyze.anharmonic import write_source_marker      # phonons/anharmonic/ has no calculation: say where it comes from
         write_source_marker(phase, plan.md_temperatures_K)
     for step in ledger.COMPUTE_STEPS:                         # tasks that are no longer planned
@@ -151,6 +151,20 @@ def prepare_phase(phase_dir, role: str = "target", steps: list[str] | None = Non
         if "md" in steps and not temps:
             log.warning("competitor step 'md' planned without temperatures for %s", phase.tag)
     plan = make_plan(role, source, steps, op, temps, gates)
+    _save(phase, plan)
+    return plan
+
+
+def extend_plan(phase_dir, steps, md_temperatures=(), like: ledger.Plan | None = None) -> ledger.Plan:
+    """Add *steps* and MD temperatures to the plan of a phase that has one; everything already planned stays.  New steps get
+    the options of the plan *like* (a competitor: its target's, so that both can share a hull), else the current ones."""
+    phase = PhaseDir.of(phase_dir)
+    old = ledger.read_plan(phase)
+    if old is None:
+        raise FileNotFoundError(f"{phase.tag}: no plan.json to extend (prepare_phase first)")
+    with ledger.applied(like or old):
+        new = make_plan(old.role, old.source, _steps(list(steps), "target_steps"), None, list(md_temperatures), old.gates)
+    plan = ledger.merge_plans(old, new)
     _save(phase, plan)
     return plan
 

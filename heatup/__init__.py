@@ -52,6 +52,8 @@ _LAZY = {
     "assess_vibrational_stability": "heatup.analyze.gates", "plot_vibrational": "heatup.analyze.vibrations",
     "migrate_database": "heatup.core.migrate",
     "assess_thermodynamic_stability": "heatup.analyze.hull", "free_energy": "heatup.analyze.thermo",
+    # the hull in stages: 0 K -> H-TS -> TI
+    "assess_cascade": "heatup.cascade", "screen_cascade": "heatup.cascade",
     # facade
     "screen": "heatup.screen", "ScreenOptions": "heatup.screen", "ScreenResult": "heatup.screen",
     "GateResult": "heatup.screen", "screen_many": "heatup.screen", "generate_and_screen": "heatup.screen",

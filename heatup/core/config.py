@@ -365,8 +365,10 @@ class GateCfg(Frozen):
     # thermodynamic
     hull_ok_eV: float = 0.010
     hull_fail_eV: float = 0.100
-    #: Spread of F_vib(T) between MD temperatures that triggers a warning
-    fe_consistency: float = 0.05
+    #: H-TS free energies that must not decide (``analyze.hts.unreliable``): a species with more than this fraction of its MD
+    #: spectrum near w = 0 counts as flowing; largest accepted violation of Gibbs-Helmholtz between MD temperatures (eV/atom)
+    hts_soft_frac: float = 0.02
+    hts_consistency_eV: float = 0.005
 
 
 @dc.dataclass
@@ -383,6 +385,22 @@ class HullCfg(Frozen):
     reference_energy_shift: dict = dc.field(default_factory=dict)
 
 
+@dc.dataclass
+class CascadeCfg(Frozen):
+    """The hull in stages of increasing cost (``heatup.cascade``): every level may reject, only the last one accepts."""
+    #: any subset, in this order: "0K" (relaxations) | "H-TS" (one MD per phase) | "TI" or "TI_quantum" (MD ladder + anchor)
+    levels: list = dc.field(default_factory=lambda: ["0K", "H-TS", "TI"])
+    #: reject above this distance to the hull (eV/atom).  Generous on purpose: what a level lets through is judged again by
+    #: the next, what it rejects is lost.  (0.1 eV/atom at 600 K = 2 kB/atom of extra entropy.)  The last level uses
+    #: ``gates.hull_ok_eV`` (accept below) and ``gates.hull_fail_eV`` (reject above); in between: inconclusive.
+    reject_0K_eV: float = 0.100
+    reject_hts_eV: float = 0.050
+    #: competitors further than this above the 0 K hull get no MD and no TI (None = all of them do)
+    competitor_window_eV: float | None = 0.100
+    #: spacing of the MD temperatures between ``ti.T_ref`` and the operating temperature at the TI level (K)
+    ti_step_K: float = 100.0
+
+
 #: the terms of the free energy (``heatup.core.contributions`` declares their models, steps, files and rules)
 TERM_KEYS = ("vibrational", "electronic", "magnetic", "configurational", "orientational", "defects")
 
@@ -394,8 +412,9 @@ class TermsCfg(Frozen):
     the SAME for every phase of a hull.
 
     ``False`` = the term is not included (``vibrational = False`` is the static 0 K hull).  ``vibrational``: ``False`` |
-    ``"ZPE"`` zero-point energy only | ``"harmonic"`` | ``"quasiharmonic"`` | ``"anharmonic"`` (effective-harmonic F from the
-    MD spectra; experimental).  Old names ``HA`` / ``QHA`` / ``VDOS`` and the old string ``"off"`` are still read.
+    ``"ZPE"`` zero-point energy only | ``"harmonic"`` | ``"quasiharmonic"`` | ``"H-TS"`` (enthalpy from the MD,
+    entropy from its spectra; ``analyze.hts``) | ``"TI"`` / ``"TI_quantum"`` (``analyze.ti``).  Old names ``HA`` / ``QHA`` and ``"off"`` are
+    still read; ``VDOS`` / ``anharmonic`` (MD phonons in the harmonic free energy: double counting) now mean ``H-TS``.
 
     Terms other than ``vibrational`` are ``False`` unless chosen, and they need data files per phase (see
     ``heatup.core.contributions``)."""
@@ -627,6 +646,7 @@ class Config(Settings):
     run: RunCfg = dc.field(default_factory=RunCfg)
     hull: HullCfg = dc.field(default_factory=HullCfg)
     terms: TermsCfg = dc.field(default_factory=TermsCfg)
+    cascade: CascadeCfg = dc.field(default_factory=CascadeCfg)
     vibrational: VibrationalCfg = dc.field(default_factory=VibrationalCfg)
     phases: PhasesCfg = dc.field(default_factory=PhasesCfg)
     generation: GenerationCfg = dc.field(default_factory=GenerationCfg)

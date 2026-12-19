@@ -120,7 +120,7 @@ LEVEL_STEPS = {"harmonic": "harmonic", "quasiharmonic": "quasiharmonic", "anharm
 GATE_STEPS = {"mechanical": ("elastic",), "structural_transition": ("md",), "thermodynamic": ()}
 #: the hull's evidence per vibrational model (``cfg.terms.vibrational``), for the target AND every competing phase
 THERMO_STEPS = {False: (), "zpe": ("harmonic",), "harmonic": ("harmonic",), "quasiharmonic": ("quasiharmonic",),
-                "anharmonic": ("md",), "ti": ("md", "frenkel_ladd"),
+                "h-ts": ("md",), "ti": ("md", "frenkel_ladd"),
                 "ti_quantum": ("harmonic", "md", "frenkel_ladd")}
 
 
@@ -143,7 +143,7 @@ def gate_steps(gate: str, model: "str | bool" = "harmonic", phase=None) -> tuple
         return base
     from heatup.core import contributions
     extra = contributions.required_steps(phase=phase, exclude=("vibrational",))
-    return base + tuple(dict.fromkeys(THERMO_STEPS[contributions.model_key(model)] + extra))
+    return base + tuple(dict.fromkeys(THERMO_STEPS[contributions.model_key(contributions.canonical("terms.vibrational", model))] + extra))
 
 
 def steps_for(gates, model: "str | bool" = "harmonic", role: str = "target") -> list[str]:
@@ -405,11 +405,12 @@ def plan_options(steps) -> dict:
 def plan_conflicts(existing: Plan, steps, options: dict) -> dict:
     """``{key: (existing, wanted)}``: options of *steps* that *existing* also plans, with a different value.
     A phase whose results were produced with other settings must not be mixed into a hull (nor silently recomputed)."""
+    from heatup.core.contributions import canonical                # old and new names of one model are no conflict
     common = [s for s in steps if s in existing.steps]
     out = {k: (existing.options[k], options[k]) for k in sorted(plan_options(common))
            if k in existing.options and k in options and existing.options[k] != options[k]}
     out.update({k: (existing.options[k], options[k]) for k in sorted(options)            # the SAME terms for every phase
-                if k.startswith("terms.") and k in existing.options and existing.options[k] != options[k]})
+                if k.startswith("terms.") and k in existing.options and canonical(k, existing.options[k]) != canonical(k, options[k])})
     return out
 
 
@@ -464,7 +465,7 @@ def resolve_gates(phase, explicit: list | None = None) -> list[str]:
 
 def vibrational_model(phase, explicit: "str | bool | None" = None) -> "str | bool":
     """Vibrational model of the hull: *explicit* > ``cfg.terms.vibrational`` > what the phase was prepared with > the
-    default of the term (``heatup.core.contributions.resolve``).  One of ``False zpe harmonic quasiharmonic anharmonic``."""
+    default of the term (``heatup.core.contributions.resolve``).  One of the keys of ``THERMO_STEPS``."""
     from heatup.core import contributions
     return contributions.model_key(contributions.resolve(phase, vibrational=explicit)["vibrational"])
 

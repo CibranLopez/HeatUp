@@ -4,7 +4,7 @@
 
 Every term is a row of ``TERMS`` with a handful of selectable MODELS.  The selection is one string per term::
 
-    cfg.terms.vibrational     = "quasiharmonic"  # False | "ZPE" | "harmonic" | "quasiharmonic" | "anharmonic" | "TI" | "TI_quantum"
+    cfg.terms.vibrational     = "quasiharmonic"  # False | "ZPE" | "harmonic" | "quasiharmonic" | "H-TS" | "TI" | "TI_quantum"
     cfg.terms.electronic      = False            # False | "dos"
     cfg.terms.magnetic        = False            # False | "ihj"
     cfg.terms.configurational = "ideal"          # False | "ideal" | "enumerated" | "monte_carlo"
@@ -96,7 +96,8 @@ def model_key(name) -> "str | bool":
 _OFF = lambda why: Model(False, doc=why)
 
 #: names of earlier versions, still read from old ``plan.json`` files and notebooks
-ALIASES = {"ha": "harmonic", "qha": "quasiharmonic", "vdos": "anharmonic"}
+ALIASES = {"ha": "harmonic", "qha": "quasiharmonic", "hts": "h-ts",
+           "anharmonic": "h-ts", "vdos": "h-ts"}       # put the MD phonons into the harmonic free energy (double counting): replaced
 
 TERMS: dict[str, Term] = {t.key: t for t in [
     Term("vibrational", "Lattice vibrations (nuclear free energy)", "harmonic", (
@@ -108,10 +109,10 @@ TERMS: dict[str, Term] = {t.key: t for t in [
         Model("quasiharmonic", "heatup.analyze.thermo:f_vib_quasiharmonic", "F_vib[quasiharmonic]",
               steps=("quasiharmonic",), settings=("harmonic", "quasiharmonic"),
               doc="E0(V) + F_vib(V,T) with the volume minimised at every T (contains thermal expansion)"),
-        Model("anharmonic", "heatup.analyze.thermo:f_vib_anharmonic", "F_vib[anharmonic]", steps=("md",),
+        Model("H-TS", "heatup.analyze.hts:f_vib_hts", "F_vib[H-TS]", steps=("md",),
               settings=("md", "analysis"), status="experimental",
-              doc="effective-harmonic F_vib from the MD velocity spectra (phonons from MD); NOT validated: VACF bias, "
-                  "finite q-mesh, no explicit anharmonic term (see analyze.terms)"),
+              doc="G = <H> - T S: enthalpy measured in the MD, entropy from the MD velocity spectrum; no 0 K phonons needed; "
+                  "not decisive for phases with hopping ions (flagged; use TI)"),
         Model("TI", "heatup.analyze.ti:f_vib_ti", "F_vib[TI]", steps=("md", "frenkel_ladd"),
               settings=("ti", "md", "analysis"), status="experimental",
               doc="thermodynamic integration: Frenkel-Ladd anchor at ti.T_ref + Gibbs-Helmholtz over the NPT MD runs; "
@@ -200,6 +201,15 @@ def project_selection(phases=None) -> tuple[dict, dict]:
 
 def model_of(key: str, name: str) -> Model:
     return TERMS[key].model(name)
+
+
+def canonical(dotted: str, name) -> "str | bool":
+    """Current name of a model that may be given by an old one: ``canonical("terms.vibrational", "VDOS") == "H-TS"``."""
+    key = dotted.split(".", 1)[-1]
+    try:
+        return TERMS[key].model(name).name if name is not None and key in TERMS else name
+    except ValueError:
+        return name
 
 
 def plan_options(sel: dict | None = None) -> dict:

@@ -18,8 +18,8 @@ Vibrational models (``cfg.terms.vibrational``)
 ``harmonic``       ``harmonic/harmonic.json`` (3 modes/atom, imaginary modes skipped and flagged)
 ``ZPE``            only the zero-point energy of the harmonic modes
 ``quasiharmonic``  ``quasiharmonic/quasiharmonic.json``: G(T) at V_eq(T) (E(V) + F_vib(V,T) + PV), replaces H0 + F_vib
-``anharmonic``     MD spectra at the available MD temperatures, interpolated in T (temperature-renormalised
-                   effective-harmonic F_vib); experimental
+``H-TS``           enthalpy measured in the MD minus T times the entropy of the MD spectrum (:mod:`heatup.analyze.hts`)
+``TI``             thermodynamic integration (:mod:`heatup.analyze.ti`)
 
 Corrections of v0.2: DOS integrates to 3 modes per atom (was 1: every F_vib 3x too small); imaginary modes are
 kept in the ModeSet and excluded from F_vib only at evaluation time, so the amount of unreliable spectrum is always
@@ -256,18 +256,6 @@ def interpolate_f_vib(
     return out
 
 
-def spread_warning(curves: np.ndarray, threshold: float) -> tuple[bool, float]:
-    """Relative spread of F_vib between different MD spectra (consistency check)."""
-    if curves.shape[0] < 2:
-        return False, 0.0
-    mean = curves.mean(axis=0)
-    ok = np.abs(mean) > 1e-6
-    if not ok.any():
-        return False, 0.0
-    rel = (curves.max(axis=0) - curves.min(axis=0))[ok] / np.abs(mean[ok])
-    worst = float(rel.max())
-    return worst > threshold, worst
-
 # ---------------------------------------------------------------------------
 # cached phonon results
 # ---------------------------------------------------------------------------
@@ -353,31 +341,6 @@ def f_vib_harmonic(phase: PhaseDir, T: np.ndarray) -> np.ndarray:
     if not ha:
         raise MissingData(f"{phase.tag}: harmonic/harmonic.json missing")
     return np.asarray(ha["modes"].f_vib(T), float)
-
-
-def f_vib_anharmonic(phase: PhaseDir, T: np.ndarray) -> np.ndarray:
-    """Effective-harmonic F_vib from the MD spectra (phonons from MD), interpolated between the MD temperatures."""
-    from heatup.analyze.trajectory import load_vdos
-    sets = []
-    for t in ledger.md_temperatures(phase):
-        v = load_vdos(phase, t)
-        if v:
-            sets.append((float(t), v["modes"]))
-    if not sets:
-        raise MissingData(f"{phase.tag}: no MD spectra (run the analysis of the MD runs first)")
-    return interpolate_f_vib(sets, T)
-
-
-def anharmonic_consistency(phase: PhaseDir, T: np.ndarray) -> tuple[bool, float]:
-    from heatup.analyze.trajectory import load_vdos
-    cur = []
-    for t in ledger.md_temperatures(phase):
-        v = load_vdos(phase, t)
-        if v:
-            cur.append(np.asarray(v["modes"].f_vib(T)))
-    if len(cur) < 2:
-        return False, 0.0
-    return spread_warning(np.array(cur), cfg.gates.fe_consistency)
 
 
 def f_vib_quasiharmonic(phase: PhaseDir, T: np.ndarray) -> np.ndarray:
@@ -546,9 +509,8 @@ def free_energy(phase_dir, temperatures, model: str | None = None) -> dict:
         if str(vib).lower() in ("ti", "ti_quantum"):
             from heatup.analyze import ti as _ti
             flags.extend(_ti.flags(phase, np.asarray(temperatures, float), model=str(vib)))
-        if vib == "anharmonic":
-            warn, spread = anharmonic_consistency(phase, np.asarray(temperatures, float))
-            if warn:
-                flags.append(f"F_vib differs by {100 * spread:.1f}% between MD temperatures")
+        if vib == "H-TS":
+            from heatup.analyze import hts as _hts
+            flags.extend(_hts.flags(phase))
     res["flags"] = flags
     return res

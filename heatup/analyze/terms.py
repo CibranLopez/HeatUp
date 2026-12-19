@@ -61,6 +61,16 @@ def u0_from_md(epot_mean_eV: float, n_atoms: int, T: float, n_dof: int | None = 
     return (float(epot_mean_eV) - 0.5 * n_dof * KB_EV * T) / n_atoms
 
 
+def md_dof(n_atoms: int, cell_dof: int = 0) -> int:
+    """Quadratic degrees of freedom in <E_pot> of an MD run: 3N - 3 of the atoms (centre of mass at rest) plus the strain
+    components a barostat lets fluctuate (6 for a free cell, 1 for volume only, 0 at fixed cell), kT/2 each.
+
+    The cell's share, 3 kT per CELL, is no thermal energy of the crystal: it vanishes as 1/N, but left in it is 3 meV/atom for
+    100 atoms at 1200 K, and integrating it over T drives G(T) away from a direct calculation (EMT Cu, 108 atoms, 900 K:
+    4 meV/atom)."""
+    return 3 * int(n_atoms) - 3 + int(cell_dof)
+
+
 def f_vib_quantum(omega_meV, weight, T) -> np.ndarray:
     """Quantum harmonic F_vib per atom (eV).  ``omega_meV`` > 0, ``weight`` = modes per atom.  Eq. 18 above."""
     om, w = np.asarray(omega_meV, float), np.asarray(weight, float)
@@ -148,61 +158,7 @@ def u0_tdep(epot_eV, u, phi) -> float:
     return float(np.mean(np.asarray(epot_eV, float) - 0.5 * np.einsum("ti,ij,tj->t", flat, phi, flat)))
 
 
-def nuclear_contribution_eha(phase, T, pressure_GPa: float = 0.0):
-    """EXPERIMENTAL - NOT VALIDATED.  Contribution (eV/atom) so that ``H0 + contribution = U0(T) + P<V> + F_vib^Q[w_VDOS(T)]``.
-
-    VALIDATION RESULT (EMT Cu, 64 atoms): disagrees with QHA by +4/+12/+20 meV/atom at 300/600/900 K although the
-    exact anharmonic correction at fixed volume is only +1.3 (600 K) / +2.6 (900 K).  Known biases: (a) VACF
-    spectrum is ~0.016 too high in <ln w> even in the harmonic limit (+2.3..2.6 meV/atom at 600 K), (b) a 64-atom
-    cell samples a coarse q-mesh (+1.4/+2.9/+4.3 meV/atom at 300/600/900 K), (c) NPT cell degrees of freedom
-    leave ~3 kT per cell inside <U> that ``u0_from_md`` does not subtract.  Prefer the quasi-harmonic model until this is validated (the old fixed-cell F_anh step was removed).
-
-    Replaces ``thermo.f_vib_anharmonic`` (which was ``F_vib`` only: the static cost of the NPT-expanded cell was
-    missing).  Reads ``md/<T>K/analysis.json`` (mean Epot, mean V) and ``vdos.json``.  U0 - H0 is interpolated in
-    T with PCHIP through the anchor (0 K, 0); above the highest MD temperature it is extended linearly (flagged).
-    """
-    from scipy.interpolate import PchipInterpolator
-    from heatup.analyze.thermo import MissingData, interpolate_f_vib
-    from heatup.analyze.trajectory import load_vdos, run_mdstats
-    from heatup.core import ledger
-    from heatup.core.layout import read_json
-
-    T = np.asarray(T, float)
-    e = phase.energy() or {}
-    h0_raw = float(e.get("enthalpy_eV_per_atom", e.get("energy_eV_per_atom", np.nan)))
-    pts, sets, flags = [(0.0, 0.0)], [], []
-    for t in ledger.md_temperatures(phase):
-        v, st = load_vdos(phase, t), run_mdstats(phase, t)
-        if not v or not st:
-            continue
-        th = st["thermo"]
-        n = int(read_json(os.path.join(phase.md_run(t), "md.json"))["n_atoms"])
-        ep = th["Epot_eV"]["mean"]
-        if ep is None or not np.isfinite(ep):
-            raise MissingData(f"{phase.tag} {t}K: no potential energies in the trajectory (needed for U0)")
-        drift = abs(th["Epot_eV"]["drift_per_ps"]) * th["production_ps"] / n
-        if drift > 5e-4:
-            flags.append(f"{t}K: Epot drifts {1e3 * drift:.2f} meV/atom over the production run (U0 not converged)")
-        Tk = v.get("T_kin_mean_K")
-        if Tk and abs(Tk - t) / t > 0.02:
-            flags.append(f"{t}K: kinetic T = {Tk:.0f} K (U0 uses the target T)")
-        u0 = u0_from_md(ep, n, t)
-        pv = pressure_GPa * GPA_TO_EV_A3 * th["V_A3"]["mean"] / n
-        pts.append((float(t), u0 + pv - h0_raw))
-        sets.append((float(t), v["modes"]))
-    if not sets:
-        raise MissingData(f"{phase.tag}: no MD spectra / statistics (run_analysis first)")
-    for f in flags:
-        log.warning("%s %s", phase.tag, f)
-    tt, cc = (np.array(a) for a in zip(*sorted(pts)))
-    if len(tt) == 2:
-        c = np.interp(T, tt, cc)
-    else:
-        c = PchipInterpolator(tt, cc, extrapolate=False)(T)
-        hi = T > tt[-1]
-        slope = (cc[-1] - cc[-2]) / (tt[-1] - tt[-2])
-        c = np.where(hi, cc[-1] + slope * (T - tt[-1]), c)
-    return c + interpolate_f_vib(sets, T)
+# The contribution built from these pieces is the vibrational model ``H-TS``: ``heatup.analyze.hts`` (U0 + F_vib = H - T S).
 
 
 # =================================================================================================================

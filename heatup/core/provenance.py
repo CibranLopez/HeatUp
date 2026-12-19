@@ -49,7 +49,7 @@ KINDS: dict[str, dict] = {
         cell="NPT cell of the MD run at each temperature",
         frequencies="effective, phonons/anharmonic/<T>K/vdos.json (from the MD run md/<T>K)",
         statistics="classical dynamics, spectra read with the quantum formula", thermal_expansion=True,
-        role="SUMMARY of the MD-derived phonons (model anharmonic, experimental) and evidence for the vibrational check; "
+        role="SUMMARY of the MD-derived phonons (entropy of the model H-TS) and evidence for the vibrational check; "
              "no calculation of its own: taken from the md/<T>K runs"),
     "perturbative": dict(
         file="phonons/perturbative/perturbative.json", family="perturbative anharmonic",

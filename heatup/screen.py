@@ -267,7 +267,7 @@ def _per_T_gates(rep: dict, temps) -> dict:
                 continue
             e = float(np.interp(t, Ts, E))
             s = STATUS_OK if e <= g.hull_ok_eV else STATUS_WARN if e <= g.hull_fail_eV else STATUS_FAIL
-            if s == STATUS_OK and downgraded:
+            if (s == STATUS_OK and downgraded) or th.get("undecided"):
                 s = STATUS_WARN
             out[t]["thermodynamic"] = GateResult("thermodynamic", s, f"{1e3 * e:.1f} meV/atom above the hull at {t} K", e)
     return out

@@ -77,6 +77,51 @@ rows = generate_and_screen({"Ba": 1, "Ti": 1, "O": 3}, n=50, method="pyxtal", ou
 # method="matgen" -> MatterGen CLI (cfg.generation.matgen_*), or register_generator("mine", fn)
 ```
 
+## Free energy from one MD run (`H-TS`)
+
+`G = <H> - T S`: the enthalpy is *measured* in the NPT `md` run (the same run as diffusion and VDOS), the entropy comes from its
+velocity spectrum. No 0 K phonons, so imaginary harmonic branches are no obstacle. It replaces `"anharmonic"` / `"VDOS"`, which put
+the MD phonons into the harmonic free energy and counted the anharmonic shift twice (Allen, PRB 92, 064106 (2015)); the old names now
+mean `"H-TS"`.
+
+```python
+cfg.terms.vibrational = "H-TS"
+```
+
+The entropy of hopping ions is not in their phonons: G comes out too low. `heatup.analyze.hts.unreliable` detects it (a species
+diffuses or has spectral weight near zero; the structure transformed; G(T) violates Gibbs-Helmholtz when there are several MD
+temperatures) and the hull is then reported as *not decisive* (`warn`), never as stable or unstable. Use `TI` for those phases.
+
+## Validation against measured free energies (`04_validation.ipynb`)
+
+`G(T) - H(298 K)` of `H-TS` and `TI` for MgO (NIST-JANAF), HfO2 (heat capacity and entropy; monoclinic -> tetragonal transition) and Cu.
+Two errors are kept apart: H-TS minus TI is the error of the *method*, TI minus experiment that of the *potential*. Results go to
+`database_validation/`. Data, structures and figures: `heatup/validation.py`.
+
+Both methods are corrected to leading order for the size of the MD cell (`terms.md_dof`): the 3 missing centre-of-mass modes and the
+3 kT per cell held by the fluctuating cell, together a few meV/atom for 100 atoms above 1000 K.
+
+## The hull in stages (`0K` -> `H-TS` -> `TI`)
+
+```python
+from heatup import screen_cascade, assess_cascade
+
+rows = screen_cascade(["candidates/X/a", "candidates/X/b"], operating_T=600, out_dir="screening")    # computes level by level
+rows[0]["verdict"], rows[0]["decided_by"], rows[0]["reason"]         # accept | reject | inconclusive
+assess_cascade("database/X/a", levels=["H-TS"])                      # one level alone, from what is on disk
+```
+
+| level | per phase | rejects above (`cfg.cascade`) |
+|---|---|---|
+| `0K` | relaxation | `reject_0K_eV` = 100 meV/atom |
+| `H-TS` | one MD run | `reject_hts_eV` = 50 meV/atom, only if the model is valid for the phase |
+| `TI` | MD ladder + anchor | `gates.hull_fail_eV`; accepts below `gates.hull_ok_eV` |
+
+Only the last level accepts. Phases where H-TS is not valid go on to TI; what cannot be computed is `inconclusive`, never rejected.
+Competitors beyond `competitor_window_eV` of the 0 K hull get no MD. Elements without a usable finite-temperature free energy (O2, S,
+I2: molten or gaseous) enter with their 0 K enthalpy, and a target that decomposes into one is `inconclusive`. The limits are
+not calibrated yet. Code: `heatup/analyze/hts.py`, `heatup/cascade.py`.
+
 ## Free energy by thermodynamic integration (`TI`, `TI_quantum`)
 
 Exact classical G(T) of the potential, no phonon picture (imaginary harmonic branches, strong anharmonicity and mobile

@@ -16,8 +16,12 @@ Workflow
    makes the hull distance depend on the method offset, not on chemistry);
 4. hull at every temperature; the target's *signed* distance to the hull of its competitors (negative = stable
    with margin) at the phase's operating temperature;
-5. optional anharmonic overlay: F(anharmonic, MD spectra) - F(selected harmonic or quasi-harmonic model) of the target is
-   added to its distance (an estimate, reported next to - never instead of - the consistent number).
+5. optional anharmonic overlay: G(H-TS, from the target's MD) - G(selected harmonic or quasi-harmonic model) of the target is
+   added to its distance (an estimate, reported next to - never instead of - the consistent number);
+6. the result may be **undecided** (``res["undecided"]``, status ``warn`` whatever the distance): the model ``H-TS`` is not valid
+   for the target or for a phase it decomposes into (hopping ions, ...: ``analyze.hts.unreliable``), or the decomposition rests
+   on an element whose free energy is unknown.  For ``H-TS`` / ``TI`` an element without a usable free energy (molten or
+   gaseous: O2, S, I2 ...) enters with its 0 K enthalpy as a placeholder - harmless unless the target decomposes into it.
 
 Not included (documented limitations): gas-phase corrections for O2/N2/F2 references, spin/orbital contributions
 beyond ``magnetic/moments.json``, finite-size / charged defects.
@@ -190,8 +194,38 @@ def pruned_competitors(target_dirs=None) -> dict[str, str]:
 # main entry
 # ---------------------------------------------------------------------------
 
-def assess_thermodynamic_stability(target_dir, operating_T: float | None = None) -> dict:
-    """Thermodynamic check for one target.  ``operating_T=None`` -> the phase's own value from ``plan.json``."""
+#: vibrational models that need a successful MD of every phase: an element may lack it (see ``_placeholders``)
+MD_MODELS = ("h-ts", "ti", "ti_quantum")
+_SAME = object()
+
+
+def _placeholders(elements, comps: dict, keep: list[Phase], T: np.ndarray) -> dict[str, tuple[dict, np.ndarray]]:
+    """0 K enthalpy (constant in T) of the best relaxed phase of every element of *elements* that has none in *comps*."""
+    out = {}
+    for el in has_element_references(elements, [c for c, _ in comps.values()]):
+        h = [(reference_energy(p.phase_dir), p) for p in keep if set(p.composition) == {el}]
+        h = [(e, p) for e, p in h if e is not None]
+        if h:
+            e, p = min(h, key=lambda x: x[0])
+            out[p.tag] = (p.composition, np.full_like(T, e))
+    return out
+
+
+def _not_decisive(method, target_dir: PhaseDir, decomposition: dict, placeholders, T: float) -> list[str]:
+    """Reasons why the hull distance at *T* must not be turned into a verdict ([] = it may)."""
+    out = [f"{tag}: no finite-temperature free energy, 0 K enthalpy used" for tag in decomposition if tag in placeholders]
+    if method == "h-ts":
+        from heatup.analyze import hts
+        root = os.path.dirname(os.path.dirname(target_dir.path))
+        for tag in [target_dir.tag] + [t for t in decomposition if t != target_dir.tag and t not in placeholders]:
+            d = target_dir if tag == target_dir.tag else PhaseDir.of(os.path.join(root, *tag.split("/")))
+            out += [f"{tag}: {r}" for r in hts.unreliable(d, T)]
+    return out
+
+
+def assess_thermodynamic_stability(target_dir, operating_T: float | None = None, window=_SAME, write: bool = True) -> dict:
+    """Thermodynamic check for one target.  ``operating_T=None`` -> the phase's own value from ``plan.json``;
+    ``window``: 0 K pruning window (default: the plan's); ``write=False`` leaves the files in ``stability/`` alone."""
     target_dir = PhaseDir.of(target_dir)
     hc = cfg.hull
     T = np.asarray(hc.temperatures, float)
@@ -216,7 +250,7 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None)
     log.info("%d relaxed competing phase(s) found", len(competitors))
 
     # 2. 0 K pruning (same rule and window as the compute stage)
-    window = ledger.prune_window(target_dir)
+    window = ledger.prune_window(target_dir) if window is _SAME else window
     try:
         keep, dropped, z = prune_competitors(target, competitors, window)
     except Exception as exc:  # noqa: BLE001
@@ -224,9 +258,10 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None)
                 "message": f"0 K hull could not be built: {exc}" + (f" ({len(refused)} competitor(s) refused: other settings)" if refused else "")}
     log.info("0 K pruning (%s): %d kept, %d dropped",
              "no window" if window is None else f"> {1e3 * window:.0f} meV", len(keep), len(dropped))
-    write_json(os.path.join(stab, "zero_K_hull.json"), {
-        "prune_window_eV": window, "e_above_hull_0K": z["e_above_hull_0K"],
-        "kept": [p.tag for p in keep], "dropped": [p.tag for p in dropped]})
+    if write:
+        write_json(os.path.join(stab, "zero_K_hull.json"), {
+            "prune_window_eV": window, "e_above_hull_0K": z["e_above_hull_0K"],
+            "kept": [p.tag for p in keep], "dropped": [p.tag for p in dropped]})
 
     # 3. G(T) for everyone, same method
     gt = free_energy(target_dir, T, method)
@@ -236,10 +271,12 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None)
     flags += [f"target: {f}" for f in gt["flags"]]
     comps: dict[str, tuple[dict, np.ndarray]] = {}
     labels: dict[str, str] = {}
+    left_out: list[str] = []
     for p in keep:
         g = free_energy(p.phase_dir, T, method)
         if not g.get("available"):
             flags.append(f"{p.tag}: {g.get('message')} - left out of the hull (computed in notebook 2?)")
+            left_out.append(p.tag)
             continue
         flags += [f"{p.tag}: {f}" for f in g["flags"]]
         comps[p.tag] = (p.composition, g["G_eV_per_atom"])
@@ -251,6 +288,10 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None)
                      "- hull distances are not comparable across calculators")
 
     # 4. hull
+    placeholders = _placeholders(target.elements, comps, keep, T) if method in MD_MODELS else {}
+    if placeholders:
+        comps = {**comps, **placeholders}
+        flags.append(f"{', '.join(placeholders)}: 0 K enthalpy used as placeholder (no {method} free energy)")
     try:
         scan = hull_scan(target.composition, gt["G_eV_per_atom"], comps)
     except Exception as exc:  # noqa: BLE001
@@ -265,7 +306,7 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None)
     overlay_on = hc.target_overlay is not False and str(hc.target_overlay).lower() == "anharmonic"   # False (or the old "off") = no overlay
     if overlay_on and method in ("harmonic", "quasiharmonic"):
         try:
-            gv = free_energy(target_dir, T, "anharmonic")
+            gv = free_energy(target_dir, T, "H-TS")
             if gv.get("available"):
                 # dF_anh (the selected model subtracted *with the same terms and T grid*)
                 dF = gv["G_eV_per_atom"] - gt["G_eV_per_atom"]
@@ -289,18 +330,23 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None)
         msg = f"{1e3 * e_T:.1f} meV/atom above the hull at {op:g} K; decomposes to {dec}"
     if mism:
         msg += " [calculator mismatch - see flags]"
+    undecided = _not_decisive(method, target_dir, decomp, placeholders, op)
+    if undecided:
+        status = STATUS_WARN
+        msg += f" - NOT decisive ({'; '.join(undecided)})" + ("; use the model TI" if method == "h-ts" else "")
 
     res = {"available": True, "status": status, "message": msg, "method": method,
            "operating_T_K": op, "e_hull_at_T_eV": e_T,
-           "decomposition": decomp, "n_competing": len(comps),
+           "decomposition": decomp, "n_competing": len(comps), "undecided": undecided, "left_out": left_out,
            "n_pruned_0K": len(dropped), "temperatures": T, "e_hull_eV": scan["e_hull_eV"],
            "stable_phases": scan["stable_phases"][i_op],
            "overlay": overlay, "flags": flags,
            "G_target_eV": gt["G_eV_per_atom"], "contributions": gt["contributions"],
            "competitors": {k: {"formula": next(p.formula for p in keep if p.tag == k)} for k in comps}}
-    write_json(os.path.join(stab, "hull_vs_T.json"), res)
-    write_json(os.path.join(stab, "secondary_phases.json"),
-               [p.to_dict() for p in keep] + [dict(p.to_dict(), pruned=True) for p in dropped])
+    if write:
+        write_json(os.path.join(stab, "hull_vs_T.json"), res)
+        write_json(os.path.join(stab, "secondary_phases.json"),
+                   [p.to_dict() for p in keep] + [dict(p.to_dict(), pruned=True) for p in dropped])
     return res
 
 

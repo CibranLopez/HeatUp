@@ -16,9 +16,13 @@ branches and strong anharmonicity), in two pieces:
    "internal" (3N - 3 degrees of freedom, centre of mass removed), the same convention as the MD (``Stationary``).
 
 2. **temperature dependence** (no extra calculation): the NPT MD runs (step ``md``, the same runs as the diffusion
-   and VDOS analysis) give H(T) = [<E_pot> + (3N-3)/2 kT + P<V>] / N, integrated with Gibbs-Helmholtz::
+   and VDOS analysis) give H(T) = <E_pot>/N + 3/2 kT + P<V>/N, integrated with Gibbs-Helmholtz::
 
        G(T)/T = G(T_ref)/T_ref - int_{T_ref}^{T} H(T')/T'^2 dT'
+
+   Finite size: both pieces are corrected to leading order in 1/N, so that they refer to 3 modes per atom like every other
+   model.  H: the atoms hold 3N - 3 quadratic degrees of freedom and the fluctuating cell 6 more (``terms.md_dof``).
+   G(T_ref): the 3 modes of the resting centre of mass are added back at the mean frequency of the Einstein crystal.
 
    H(T) is piecewise linear between the data points and integrated exactly; the classical limit H(0) = H0 (relaxed
    enthalpy) is the node at 0 K, so G(0) = H0.  No extrapolation: the hull's temperatures must lie inside the data.
@@ -223,10 +227,15 @@ def load_frenkel_ladd(phase) -> dict | None:
 def enthalpy_points(phase) -> tuple[np.ndarray, np.ndarray, list[str]]:
     """(T, H per atom, notes): the classical limit at 0 K (relaxed enthalpy), the anchor run at T_ref and every
     finished NPT MD run (``mdstats`` is computed on the fly if missing)."""
+    from heatup.analyze.terms import md_dof, u0_from_md
     from heatup.analyze.trajectory import run_mdstats
     from heatup.core import ledger
     phase = PhaseDir.of(phase)
     fl = load_frenkel_ladd(phase) or {}
+
+    def enthalpy(epot, v, n, t, cell_dof):                     # per atom, 3 modes per atom (finite size: module docstring)
+        return u0_from_md(epot, n, t, md_dof(n, cell_dof)) + 3.0 * KB_EV * t + P * v / n
+
     e = phase.energy() or {}
     notes: list[str] = []
     P = float(fl.get("pressure_GPa", cfg.md.pressure_GPa)) / 160.21766208
@@ -234,7 +243,9 @@ def enthalpy_points(phase) -> tuple[np.ndarray, np.ndarray, list[str]]:
     if "enthalpy_eV_per_atom" in e:
         pts[0.0] = float(e["enthalpy_eV_per_atom"])
     if fl.get("H_ref_eV_per_atom") is not None:
-        pts[float(fl["T_ref_K"])] = float(fl["H_ref_eV_per_atom"])
+        n = int(fl["n_atoms"])
+        pts[float(fl["T_ref_K"])] = enthalpy(n * fl["Epot_mean_eV_per_atom"], n * fl["V_A3_per_atom"], n, float(fl["T_ref_K"]),
+                                             1 if cfg.ti.hydrostatic else 6)
     for t in ledger.md_temperatures(phase):
         meta = read_json(os.path.join(phase.md_run(t), "md.json")) or {}
         if str(meta.get("ensemble", "")).upper() != "NPT":
@@ -245,8 +256,7 @@ def enthalpy_points(phase) -> tuple[np.ndarray, np.ndarray, list[str]]:
         if not th or th.get("Epot_eV") is None or th.get("V_A3") is None:
             notes.append(f"md/{t}K: no thermodynamic averages, skipped")
             continue
-        n = int(meta["n_atoms"])
-        h = (th["Epot_eV"]["mean"] + 0.5 * (3 * n - 3) * KB_EV * t + P * th["V_A3"]["mean"]) / n
+        h = enthalpy(th["Epot_eV"]["mean"], th["V_A3"]["mean"], int(meta["n_atoms"]), float(t), 6)
         pts[float(t)] = h                         # an MD run at T_ref replaces the anchor's shorter average
     T = np.array(sorted(pts))
     return T, np.array([pts[t] for t in T]), notes
@@ -262,8 +272,9 @@ def ti_gibbs(phase, T) -> dict:
         raise MissingData(f"{phase.tag}: Frenkel-Ladd anchor invalid: " + "; ".join(fl.get("invalid_reasons", [])))
     Tn, Hn, notes = enthalpy_points(phase)
     Tg, Hg = smooth_enthalpy(Tn, Hn)
+    G_ref = float(fl["G_ref_eV_per_atom"]) + float(fl["F_einstein_eV_per_atom"]) / (int(fl["n_atoms"]) - 1)     # 3N - 3 -> 3N modes
     try:
-        G = gibbs_helmholtz(float(fl["T_ref_K"]), float(fl["G_ref_eV_per_atom"]), Tg, Hg, T)
+        G = gibbs_helmholtz(float(fl["T_ref_K"]), G_ref, Tg, Hg, T)
     except ValueError as exc:
         raise MissingData(f"{phase.tag}: {exc} (plan MD temperatures with heatup.analyze.ti.ladder)") from exc
     return {"G": G, "T_nodes": Tn, "H_nodes": Hn, "notes": notes, "anchor": fl}
