@@ -1,4 +1,4 @@
-# HeatUp 0.3
+# HeatUp 0.5
 
 Automatic, temperature-aware stability assessment of a crystal with a machine-learning potential
 (MACE-MP by default), plus an optional generative front end for new candidate structures.
@@ -37,45 +37,51 @@ r.reasons, r.e_hull_eV, r.gates                              # why, hull energy 
 r = screen("work/BaTiO3/P4mm", stage="post_md", options=...) # all four gates incl. MD and the T-dependent hull
 ```
 
-**Interactive / notebooks:**
+**Studying given materials - the notebooks** (`01_prepare` -> `02_compute` -> `03_analysis`, one folder tree):
 
 ```python
-from heatup import cfg, run_pipeline, screen_many, summary_rows
+from heatup import cfg, prepare_project, run_plan, run_analysis, evaluate, evaluate_all, status
 
-cfg.calc.model_overrides = {"BaTiO3": "BTO_MACE.model"}     # per-material fine-tuned model
+cfg.calc.model = "BTO_MACE.model"                           # the potential (file or mace_mp name); per material: cfg.calc.model_overrides
 cfg.hull.operating_T = 600
-cfg.gates.mobile_species = []                               # ["Li"] for a superionic conductor
-
+cfg.analysis.mobile_species = []                            # ["Li"] for a superionic conductor
 cfg.gates.enabled = ["mechanical", "vibrational", "thermodynamic"]     # gates are independent: pick any subset
-cfg.phonon.fc_order = 3                                    # optional: third-order constants (pip install phono3py) -> kappa(T), linewidths
+cfg.terms.vibrational = "harmonic"                          # free-energy model of the hull: "harmonic", "H-TS", "TI", ...
 cfg.run.force = ["md"]                                      # recompute these steps (or "all"); [] = use the cache
 
-report = run_pipeline("database/BaTiO3/P4mm", md_temperatures=[600])   # one phase, the enabled gates
-print(report["overall"], report["flags"])                              # + stability/report_post_md.{json,png}
-
-rows = screen_many(["input/candidates/X/a", "input/candidates/X/b"], out_dir="screening")   # many targets
+prepared = prepare_project(run_list)       # 01: structures + competing phases on disk, plan.json per phase (no calculator)
+run_plan()                                 # 02: run what the plans ask for, cheapest first; resumable, each step in its own process
+run_analysis(); reports = evaluate_all()   # 03: read the files and judge them (no calculator; DFT results in the same files work too)
+status()                                   # what is done / pending / failed, per phase and step
 ```
 
-`heatup.report.print_layout(root)` prints this tree with file sizes (the notebooks do it after every stage).
+**Many candidates:** `screen_many(targets, out_dir="screening")` (0 K pre-screen, then the enabled gates of the survivors) and
+`screen_cascade(targets, operating_T=600)` (hull in stages, below).  `heatup.analyze.report.print_layout(root)` prints the tree.
 
-Sizing options (`supercell`, `min_length_A`, `max_atoms` of `phonon` / `fc3` / `md`) default to `None` = as needed: an explicit `supercell` wins, otherwise the smallest cell with perpendicular widths >= `min_length_A` (built-in default when `None`), and no atom limit unless you set one.
+Sizing options (`supercell`, `min_length_A` / `min_cell_A`, `max_atoms` of `harmonic` / `perturbative` / `md` / `ti`) default to
+`None` = as needed: an explicit `supercell` wins, otherwise the smallest cell with perpendicular widths >= the minimum length
+(built-in default when `None`), and no atom limit unless you set one.
 
-Directory layout (`<root>/<material>/<label>/`): `POSCAR` -> `relaxation/` `elastic/` `phonons/` `md/<T>K/`
-`stability/` (`report_<stage>.json`, `result_<stage>.json`). Every step directory holds a `manifest.json`.
-Trees: `database_root` (your targets, read/write), `candidates_root` (your input structures, **read-only**),
-`competing_root` (everything HeatUp fetches, generates or mirrors as competing phases, with their results).
+Directory layout (`<root>/<material>/<label>/`, `heatup.core.layout`): `POSCAR` `plan.json` -> `relaxation/` `elastic/`
+`phonons/<level>/` `md/<T>K/` `ti/` `stability/` (`report_<stage>.json`, `result_<stage>.json`).  Every step directory holds a
+`step_<step>.json` (task, options fingerprint, input hashes, result).  Two trees: `candidates_root` holds structures (yours,
+Materials Project downloads, generated ones); `database_root` holds everything computed - targets *and* competing phases.
 
-Each expensive step runs in a child process (`python -m heatup._worker <step> <phase_dir>`), which returns
-all GPU memory to the OS and receives the live config as one JSON env var (`HEATUP_CONFIG`). Only
-documented CUDA runtime failures are retried on CPU; real errors are reported once.
+Each expensive step runs in a child process (`python -m heatup.compute.runtime <step> <phase_dir>`), which returns all GPU
+memory to the OS and receives the live config as one JSON env var (`HEATUP_CONFIG`). Only documented CUDA runtime failures
+are retried on CPU; real errors are reported once.
 
 Generate and screen new compositions:
 
 ```python
-from heatup.workflow import generate_and_screen
+from heatup import generate_and_screen
 rows = generate_and_screen({"Ba": 1, "Ti": 1, "O": 3}, n=50, method="pyxtal", out_dir="screening")
-# method="matgen" -> MatterGen CLI (cfg.generation.matgen_*), or register_generator("mine", fn)
+# method="matgen" -> MatterGen CLI (cfg.generation.matgen_*), or heatup.prepare.generation.register_generator("mine", fn)
 ```
+
+**Used by:** [SSE-AL](https://github.com/CibranLopez/SSE-AL) (active learning of ionic conductors) calls `screen`, `run_step`,
+`build_md_cell` and shares `cfg` and the folder layout; its `tests/test_heatup_contract.py` checks that contract with EMT.
+Keep `docs/INTEGRATION.md` in step with any change to those names.
 
 ## Free energy from one MD run (`H-TS`)
 
@@ -145,25 +151,22 @@ transition. Code: `heatup/compute/ti.py`, `heatup/analyze/ti.py`; settings `cfg.
 
 ## Modules
 
-`config` `constants` `paths` `structure` `calculator` `manifest` `runtime` - infrastructure ·
-`relax` `elastic` `phonons` `md` `md_analysis` `vdos` `vibthermo` - computations ·
-`fc3` (anharmonic diagnostics) · `mechanical` `structural_transition` `vibrational` `thermodynamic` - gates ·
-`free_energy` `phases` `generation` - thermodynamic inputs ·
-`api` (stable entry point) `pipeline` `workflow` `plotting` - orchestration ·
-`builders` `report` `validation` - notebook helpers.
+`heatup.core` (`config` `layout` `ledger` `contributions` `provenance` `migrate`) - settings, folder layout, step records ·
+`heatup.prepare` (`plan` `phases` `export` `generation`) - structures, competing phases, plans, inputs for other codes ·
+`heatup.compute` (`runtime` `execute` `calculator` `static` `harmonic` `quasiharmonic` `perturbative` `md` `ti`) - the steps ·
+`heatup.analyze` (`gates` `hull` `thermo` `terms` `vibrations` `trajectory` `hts` `ti` `evaluate` `report` ...) - reads files only ·
+`heatup.screen` (the entry point for other software) · `heatup.cascade` (hull in stages) · `heatup.validation` (reference data).
 
 ## Tests
 
 ```bash
-pytest                 # 42 fast unit/analytic tests
-pytest -m slow         # 11 end-to-end runs with ASE's EMT potential (Cu/Ag/Au), ~4 min
-HEATUP_BACKEND=emt jupyter nbconvert --execute notebooks/03_binary_validation.ipynb
+pytest                 # fast unit/analytic tests
+pytest -m slow         # end-to-end runs with ASE's EMT potential (Cu/Ag/Au), a few minutes
 ```
 
-Notebooks: `01_structure_and_md` (prepare), `02_stability_analysis` (gates + hull), `03_binary_validation`
-(Ag-Au-Cu: miscible vs immiscible, elastic moduli vs experiment). Convention (enforced by a test): notebooks hold
-configuration and *visible loops* over steps/gates only - no `def`/`class`/`lambda`. Structure builders live in
-`heatup.builders`, tables and figures in `heatup.report`, reference data in `heatup.validation`.
+Notebooks: `01_prepare`, `02_compute` (optional), `03_analysis`, `04_validation`.  Convention (enforced by `tests/test_notebooks.py`):
+notebooks hold configuration and *visible loops* only - no `def`/`class`/`lambda`; tables and figures live in `heatup.analyze.report`,
+reference data in `heatup.validation`.
 
 ## Status
 

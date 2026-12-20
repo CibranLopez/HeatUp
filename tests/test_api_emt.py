@@ -29,18 +29,18 @@ def world(tmp_path_factory):
     c3a[0].symbol = "Au"
     ag_cu = bulk("Cu", "fcc", a=3.85, cubic=True)
     ag_cu.set_chemical_symbols(["Cu", "Ag", "Ag", "Cu"])
-    return {"db": db, "cand": cand, "competing": str(base / "competing"),
+    return {"db": db, "cand": cand,
             "cu3au": put(db, "Cu3Au", "Pm-3m", c3a), "agcu": put(db, "AgCu", "P4-mmm", ag_cu),
             "bcc": put(db, "Cu_bcc", "Im-3m", bulk("Cu", "bcc", a=2.87, cubic=True))}
 
 
 def opts(w, **kw):
-    cfg_ = {"md.n_steps": 6000, "md.equil_ps": 1.0, "md.min_cell_A": 8.0, "gates.block_ps": 1.0,
+    cfg_ = {"md.n_steps": 6000, "analysis.equil_ps": 1.0, "md.min_cell_A": 8.0, "analysis.block_ps": 1.0,
             "gates.min_production_ps": 2.0, "hull.temperatures": [0.0, 100.0, 200.0, 300.0, 400.0],
             "phases.candidates_root": w["cand"]}
     cfg_.update(kw.pop("config", {}))
-    return ScreenOptions(backend="emt", database_root=w["db"], competing_root=w["competing"],
-                         sources=["database", "candidates", "competing"], operating_T=300.0, device="cpu",
+    return ScreenOptions(backend="emt", database_root=w["db"],
+                         sources=["database", "candidates"], operating_T=300.0, device="cpu",
                          config=cfg_, **kw)
 
 
@@ -53,7 +53,7 @@ def test_pre_md_accepts_and_never_writes_into_candidates(world):
     assert set(r.gates) == {"mechanical", "hull_0K"}
     assert sorted(str(p) for p in __import__("pathlib").Path(world["cand"]).rglob("*")) == snap
     assert sorted(os.listdir(world["cand"])) == before
-    assert os.path.isdir(os.path.join(world["competing"], "Cu")) and r.complete
+    assert os.path.isdir(os.path.join(world["db"], "Cu", "Fm-3m")) and r.complete      # competitor computed in the database
     assert os.path.exists(os.path.join(world["cu3au"], "stability", "result_pre_md.json"))
     assert not os.path.exists(os.path.join(world["cu3au"], "stability", "report_post_md.json"))
     assert cfg.calc.backend != "emt"                                   # global config untouched

@@ -331,7 +331,10 @@ def _pre_md(phase: PhaseDir, o: ScreenOptions, T_op: float) -> dict:
         from heatup.analyze.gates import assess_vibrational_stability
         from heatup.analyze.hull import assess_thermodynamic_stability
         if "vibrational" in enabled:
-            vib = assess_vibrational_stability(phase)
+            # pre_md is the stage before any MD: judge the 0 K phonons only, even when MD runs of this phase already exist
+            # (a phase revisited at a new temperature), whose VDOS would otherwise decide (``cfg.vibrational.sources``)
+            static = [x for x in cfg.vibrational.sources if x != "anharmonic"] or ["harmonic"]
+            vib = assess_vibrational_stability(phase, sources=static)
             gates["vibrational"] = _gate("vibrational", vib)
         if "thermodynamic" in enabled:
             try:

@@ -26,7 +26,7 @@ def project(tmp_path, monkeypatch):
     cfg.calc.backend, cfg.calc.device = "emt", "cpu"
     cfg.phases.database_root, cfg.phases.candidates_root = "database", "input/candidates"
     cfg.phases.sources = ["database", "candidates"]
-    cfg.phonon.min_length_A = 8.0
+    cfg.harmonic.supercell, cfg.harmonic.min_length_A = None, 8.0
     cfg.md.n_steps, cfg.md.nblock, cfg.md.min_cell_A = 1000, 5, 8.0
     cfg.analysis.equil_ps, cfg.analysis.block_ps = 0.5, 1.0
     write_phase("input/candidates", "Cu3Au", "L1_2", l1_2("Cu", "Au", 3.75))

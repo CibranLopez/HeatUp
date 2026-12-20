@@ -5,8 +5,8 @@ import pytest
 from pymatgen.core import Lattice, Structure
 
 from heatup import ScreenOptions, cfg, screen
-from heatup.api import GateResult, _dotted, decide
-from heatup import phases
+from heatup.prepare import phases
+from heatup.screen import GateResult, _dotted, decide
 
 
 def G(name, status, msg=""):
@@ -24,20 +24,20 @@ def test_invalid_stage_and_option_names_raise():
 
 def test_options_map_to_config_keys():
     d = _dotted(ScreenOptions(operating_T=600, mobile_species=["Li"], thresholds={"hull_ok_eV": 0.02},
-                              model="m", competing_root="/c", config={"md.n_steps": 5}))
-    assert d == {"hull.operating_T": 600, "gates.mobile_species": ["Li"], "gates.hull_ok_eV": 0.02,
-                 "calc.model": "m", "phases.competing_root": "/c", "md.n_steps": 5}
+                              model="m", candidates_root="/c", config={"md.n_steps": 5}))
+    assert d == {"hull.operating_T": 600, "analysis.mobile_species": ["Li"], "gates.hull_ok_eV": 0.02,
+                 "calc.model": "m", "phases.candidates_root": "/c", "md.n_steps": 5}
 
 
 def test_options_are_scoped_to_the_call(tmp_path):
     d = tmp_path / "X" / "a"
     d.mkdir(parents=True)                                              # no POSCAR -> early, compute-free return
-    before = (cfg.gates.mobile_species, cfg.hull.operating_T, cfg.calc.model, cfg.gates.hull_ok_eV)
+    before = (cfg.analysis.mobile_species, cfg.hull.operating_T, cfg.calc.model, cfg.gates.hull_ok_eV)
     r = screen(d, "pre_md", options=ScreenOptions(operating_T=999, mobile_species=["Li"], model="other",
                                                   thresholds={"hull_ok_eV": 0.5}))
     assert r.verdict == "inconclusive" and "POSCAR" in r.reasons[0] and r.operating_T_K == 999
     assert r.model == "other"
-    assert before == (cfg.gates.mobile_species, cfg.hull.operating_T, cfg.calc.model, cfg.gates.hull_ok_eV)
+    assert before == (cfg.analysis.mobile_species, cfg.hull.operating_T, cfg.calc.model, cfg.gates.hull_ok_eV)
 
 
 def test_legacy_model_name_is_normalised():
@@ -82,10 +82,10 @@ class _Doc:
         self.symmetry = S()
 
 
-def test_mp_results_go_to_competing_root_and_query_is_cached(tmp_path, monkeypatch):
+def test_mp_results_go_to_the_given_root_and_query_is_cached(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(phases, "_mp_query", lambda els: calls.append(1) or [_Doc("mp-30", 3.6)])
-    root = str(tmp_path / "competing")
+    root = str(tmp_path / "candidates")
     els = frozenset({"Cu"})
     a = phases.fetch_mp_phases(els, root)
     assert [p.phase_dir.path for p in a] == [os.path.join(root, "Cu", "Fm-3m_mp-30")]
@@ -98,21 +98,20 @@ def test_mp_results_go_to_competing_root_and_query_is_cached(tmp_path, monkeypat
     assert len(calls) == 2
 
 
-def test_candidates_are_mirrored_never_written(tmp_path):
+def test_candidates_are_copied_to_the_database_never_written(tmp_path):
     from ase.build import bulk
     from ase.io import write
-    cand, comp = tmp_path / "input" / "candidates", tmp_path / "competing"
+    cand, db = tmp_path / "candidates", tmp_path / "database"
     d = cand / "Cu" / "x"
     d.mkdir(parents=True)
     write(str(d / "POSCAR"), bulk("Cu", "fcc", a=3.61, cubic=True), format="vasp", direct=True)
-    cfg.phases.sources = ["candidates", "competing"]
-    cfg.phases.candidates_root, cfg.phases.competing_root = str(cand), str(comp)
+    cfg.phases.sources = ["database", "candidates"]
+    cfg.phases.candidates_root, cfg.phases.database_root = str(cand), str(db)
     before = sorted(str(p) for p in cand.rglob("*"))
     refs = phases.find_reference_phases(["Cu"])
-    assert len(refs) == 1 and str(refs[0].phase_dir.path).startswith(str(comp))
+    assert len(refs) == 1 and str(refs[0].phase_dir.path) == str(db / "Cu" / "x")      # computed in the database
     assert sorted(str(p) for p in cand.rglob("*")) == before            # untouched
-    # the structure being screened must not become its own reference
-    cfg.phases.competing_root = str(tmp_path / "competing2")
+    # the structure being screened must not become its own reference (neither it nor its database copy)
     assert phases.find_reference_phases(["Cu"], exclude=[d]) == []
 
 

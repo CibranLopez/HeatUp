@@ -25,8 +25,8 @@ def emt():
     """EMT backend (Cu/Ag/Au only) + short-run settings, for MD-free/light tests."""
     cfg.calc.backend = "emt"
     cfg.md.n_steps = 6000
-    cfg.md.equil_ps = 1.0
+    cfg.analysis.equil_ps = 1.0
     cfg.md.min_cell_A = 8.0
-    cfg.gates.block_ps = 1.0
+    cfg.analysis.block_ps = 1.0
     cfg.gates.min_production_ps = 2.0
     return cfg

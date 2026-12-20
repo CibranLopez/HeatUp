@@ -43,24 +43,26 @@ r = screen(sym_dir, stage="pre_md" | "post_md", options=ScreenOptions(...))
 * Reports are per stage: `stability/report_pre_md.json`, `report_post_md.json` (with `stage` and `complete`
   fields) and `result_<stage>.json`. A stage never reads or overwrites another stage's files.
 * A report is **never returned from cache**. Every call recomputes the verdict from the cached *step*
-  outputs (`relaxation/`, `elastic/`, `phonons/`, `md/<T>K/`), and each step is invalidated by its own
-  `manifest.json` (fingerprint of the options that matter for that step + hashes of its input files). Changing
+  outputs (`relaxation/`, `elastic/`, `phonons/<level>/`, `md/<T>K/`), and each step is invalidated by its own
+  `step_<step>.json` (fingerprint of the options that matter for that step + hashes of its input files). Changing
   the structure, the model or a relevant option recomputes exactly that step and what depends on it.
-* Materials Project queries are cached in `<competing_root>/_mp_index/` (re-queried when `mp_max_*` change; delete the
+* Materials Project queries are cached in `<candidates_root>/_mp_index/` (re-queried when `mp_max_*` change; delete the
   index file to force a re-query).
 
 ## 3. Options are arguments
 
 All options go through `ScreenOptions` (shorthand: `screen(d, "pre_md", operating_T=600)`):
 `operating_T`, `md_temperatures`, `mobile_species`, `thresholds` (`{"hull_ok_eV": 0.02, ...}` = any
-`gates.*` key), `pre_md_hull_reject_eV`, `accept_warn`, `hull`, `backend`, `model`, `model_overrides`, `device`,
-`database_root`, `competing_root`, `sources`, `mp_api_key`, `compute`, `gates`, `force`, `save_figure`,
-and `config={"md.n_steps": 20000, "phonon.delta_A": 0.02}` for anything else (`section.option`).
+`gates.*` key), `pre_md_hull_reject_eV`, `pre_md_phonons`, `relax`, `accept_warn`, `backend`, `model`, `model_overrides`,
+`device`, `database_root`, `candidates_root`, `sources`, `mp_api_key_env`, `compute`, `gates`, `force`, `save_figure`,
+and `config={"md.n_steps": 20000, "harmonic.delta_A": 0.02}` for anything else (`section.option`; an unknown name raises
+before any work).  `ScreenResult.per_T` gives every gate at every temperature of `md_temperatures` from one call.
 **Gates are independent and selected by config:** `gates=["mechanical", "thermodynamic"]` (or `cfg.gates.enabled`)
 runs only those; every enabled gate is evaluated whatever the others say, and a disabled one is reported as
 `skipped` and never influences the verdict. **Force rerun:** `force=True` (all steps), `force="md"` or
-`force=["relax", "elastic"]` (any of `relax elastic phonons qha fc3 md analysis`) recompute those steps even if their
-manifest is fresh; default `None` follows `cfg.run.force` (empty = use the cache).
+`force=["relax", "elastic"]` (any step of `heatup.core.ledger.STEPS`: `relax elastic harmonic quasiharmonic perturbative
+md frenkel_ladd mdstats vdos transition`, or the group `analysis`) recompute those steps even if their record is fresh;
+default `None` follows `cfg.run.force` (empty = use the cache).
 They apply for the duration of the call and are restored afterwards - the caller's process-wide `cfg` is not
 modified. Calls hold a lock (the config is process-global); parallelise with processes, not threads.
 Step subprocesses receive the effective options as one JSON env var.
@@ -75,7 +77,7 @@ from heatup import default_model, build_calculator, relax_atoms, elastic_tensor,
 default_model("BaTiO3")            # the single model name/path (cfg.calc.model, env MACE_MODEL_PATH,
                                    # per-material cfg.calc.model_overrides)
 calc = build_calculator(device="cuda", material="BaTiO3")           # ASE calculator, all backends
-relax_atoms(atoms, calc, fmax=0.005, max_steps=500, relax_cell=True)
+relax_atoms(atoms, calc, fmax=0.005, max_steps=500, relax_cell=True)     # keyword-only options
 C = elastic_tensor(atoms, calc, delta=0.004, relax_ions=True, fmax=0.002)     # GPa, 6x6
 ```
 
@@ -83,20 +85,30 @@ The default is the valid `mace_mp` name `medium-mpa-0`. Legacy spellings that ci
 (`mace-mpa-0-medium`) are normalised to it by `cfg.calc.model_for`, so two repos can no longer end up with
 different models by typo. To migrate a repo that carries its own copy: delete the copy, set
 `MACE_MODEL_PATH` (or pass `ScreenOptions(model=...)`) once, and call the functions above.
-MD is run through `screen(..., "post_md")` or `heatup.run_step("md", phase_dir, temperature=T)`.
+MD is run through `screen(..., "post_md")` or, step by step, as SSE-AL does:
 
-## 5. Competing phases have their own tree
+```python
+import heatup
+heatup.run_step("relax", phase_dir)                          # own process (GPU memory returned), cached, never raises
+heatup.build_md_cell(heatup.PhaseDir(phase_dir))             # md/POSCAR + md/cell.json from cfg.md (min_cell_A, max_atoms)
+heatup.run_step("md", phase_dir, temperature=800)            # md/800K/output.traj; md.json is written last = complete
+heatup.PhaseDir(phase_dir).md_temperatures()                 # finished runs
+```
 
-| tree | owner | HeatUp writes? |
+Paths: ask `heatup.PhaseDir` (`.contcar`, `.elastic_json`, `.harmonic_dir`, `.md_run(T)`, ...) rather than spelling them.
+
+## 5. Two trees: structures and results
+
+| tree | holds | HeatUp writes? |
 |---|---|---|
-| `database_root` | your targets and their results | yes (inside each target's folder) |
-| `candidates_root` | your input structures | **never** |
-| `competing_root` (default `competing_phases/`) | Materials Project downloads, generated structures, mirrored copies of `candidates` - each with its own relaxation/phonon results | yes |
+| `candidates_root` | structures: yours, Materials Project downloads (`<formula>/<sg>_<mp-id>/`, the `_mp_index/` cache), generated ones | only new Materials Project / generated structures; never inside an existing folder |
+| `database_root` | everything that is *computed*: targets **and** competing phases, told apart by `role` in their `plan.json` | yes |
 
-A candidate used as a competitor is *copied* to `competing_root/<formula>/cand_<label>/` and computed there;
-the structure being screened is excluded from its own references. `competing_root` is a cache and can be deleted at any time. Use one per model: a step
-computed with another model is recomputed in place (its manifest fingerprint contains the model), so projects
-using different models should not share one.
+A structure from `candidates_root` that a hull needs is *copied* to `database_root/<formula>/<label>/` and computed there
+(`heatup.prepare.phases.promote`); an existing database entry wins.  The structure being screened is excluded from its own
+references.  Use one database per model: a step computed with another model is recomputed in place (its record's
+fingerprint contains the model).  Because competing phases live next to the targets, a project such as SSE-AL can reuse
+their relaxations and MD runs.
 
 ## 6. Things the calling project still decides
 

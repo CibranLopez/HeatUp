@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-NB = sorted(glob.glob(os.path.join(os.path.dirname(__file__), "..", "notebooks", "*.ipynb")))
+NB = sorted(glob.glob(os.path.join(os.path.dirname(__file__), "..", "*.ipynb")))
 
 
 @pytest.mark.parametrize("path", NB)

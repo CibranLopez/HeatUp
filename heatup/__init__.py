@@ -23,6 +23,11 @@ import sys
 
 from heatup.core.config import cfg, load_json, override, reset  # noqa: E402,F401
 from heatup.core.layout import PhaseDir  # noqa: E402,F401
+# The facade is bound eagerly (it is light: no torch, no phonopy).  Lazily, ``heatup.screen`` would be the *module* whenever
+# someone imported ``heatup.screen`` (e.g. ``from heatup.screen import screen_many``) before first calling ``heatup.screen(...)``:
+# the import system sets the package attribute to the submodule, and ``heatup.screen(d)`` then raises "module is not callable".
+from heatup.screen import (GateResult, ScreenOptions, ScreenResult, generate_and_screen, screen,  # noqa: E402,F401
+                           screen_many)
 
 def verbose(level: int = logging.INFO) -> None:
     """Switch on console logging (call once in a notebook)."""
@@ -54,11 +59,9 @@ _LAZY = {
     "assess_thermodynamic_stability": "heatup.analyze.hull", "free_energy": "heatup.analyze.thermo",
     # the hull in stages: 0 K -> H-TS -> TI
     "assess_cascade": "heatup.cascade", "screen_cascade": "heatup.cascade",
-    # facade
-    "screen": "heatup.screen", "ScreenOptions": "heatup.screen", "ScreenResult": "heatup.screen",
-    "GateResult": "heatup.screen", "screen_many": "heatup.screen", "generate_and_screen": "heatup.screen",
 }
-__all__ = ["__version__", "cfg", "load_json", "override", "reset", "verbose", "PhaseDir", *_LAZY]
+__all__ = ["__version__", "cfg", "load_json", "override", "reset", "verbose", "PhaseDir",
+           "screen", "ScreenOptions", "ScreenResult", "GateResult", "screen_many", "generate_and_screen", *_LAZY]
 
 
 def __getattr__(name: str):
