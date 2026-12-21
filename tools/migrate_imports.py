@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rewrite ``heatup`` imports of a v0.3 module (e.g. ``fc3.py``) for the v0.4 layout.
+"""Rewrite ``heatup`` imports of a v0.3 module (e.g. ``fc3.py``) for the current (v0.5) layout.
 
     python tools/migrate_imports.py path/to/fc3.py [more files ...]      # edits in place, keeps <file>.bak
 
@@ -23,8 +23,8 @@ MODULE_MAP = {
     "builders": "heatup.prepare.phases", "phases": "heatup.prepare.phases",
     "generation": "heatup.prepare.generation",
     "calculator": "heatup.compute.calculator", "runtime": "heatup.compute.runtime",
-    "relax": "heatup.compute.static", "elastic": "heatup.compute.static", "fc3": "heatup.compute.fc3",
-    "phonons": "heatup.compute.phonons", "md": "heatup.compute.md",
+    "relax": "heatup.compute.static", "elastic": "heatup.compute.static", "fc3": "heatup.compute.perturbative",
+    "phonons": "heatup.compute.harmonic", "md": "heatup.compute.md",
     "vibthermo": "heatup.analyze.thermo", "free_energy": "heatup.analyze.thermo",
     "md_analysis": "heatup.analyze.trajectory", "vdos": "heatup.analyze.trajectory",
     "structural_transition": "heatup.analyze.trajectory",
@@ -35,7 +35,13 @@ MODULE_MAP = {
     "workflow": "heatup.screen", "api": "heatup.screen",
 }
 NAME_MAP = {  # (old module, name) -> (new module, new name)
-    ("phonons", "load_ha"): ("heatup.analyze.thermo", None), ("phonons", "load_qha"): ("heatup.analyze.thermo", None),
+    ("phonons", "load_ha"): ("heatup.analyze.thermo", "load_harmonic"),
+    ("phonons", "load_qha"): ("heatup.analyze.thermo", "load_quasiharmonic"),
+    ("phonons", "run_ha"): ("heatup.compute.harmonic", "run_harmonic"),
+    ("phonons", "collect_ha"): ("heatup.compute.harmonic", "collect_harmonic"),
+    ("phonons", "run_qha"): ("heatup.compute.quasiharmonic", "run_quasiharmonic"),
+    ("md", "build_md_cell"): ("heatup.prepare.export", None),
+    ("fc3", "run_fc3"): ("heatup.compute.perturbative", "run_perturbative"),
     ("structural_transition", "assess_structural_transition"): ("heatup.analyze.gates", None),
     ("structural_transition", "verdict"): ("heatup.analyze.gates", "transition_verdict"),
     ("structural_transition", "assess_sim"): ("heatup.analyze.trajectory", "run_transition"),
@@ -44,13 +50,19 @@ NAME_MAP = {  # (old module, name) -> (new module, new name)
     ("pipeline", "run_batch"): ("heatup.analyze.evaluate", "evaluate_all"),
     ("pipeline", "database_status"): ("heatup.analyze.evaluate", "status"),
     ("workflow", "prescreen"): ("heatup.screen", None),
-    ("fc3", "load_fc3"): ("heatup.analyze.thermo", None), ("fc3", "anharmonic_summary"): ("heatup.analyze.thermo", None),
+    ("fc3", "load_fc3"): ("heatup.analyze.thermo", "load_perturbative"),
+    ("fc3", "anharmonic_summary"): ("heatup.analyze.thermo", "perturbative_summary"),
+    ("thermodynamic", "hull_distance"): ("heatup.analyze.hull", None),
+    ("constants", "H_MEV_FS"): ("heatup.core.config", None),
 }
-REMOVED_OPTIONS = ["cfg.md.equil_ps", "cfg.md.stride", "cfg.gates.block_ps", "cfg.gates.mobile_species",
-                   "cfg.hull.prune_window_eV"]
 HINT = {"cfg.md.equil_ps": "cfg.analysis.equil_ps", "cfg.md.stride": "cfg.analysis.stride",
         "cfg.gates.block_ps": "cfg.analysis.block_ps", "cfg.gates.mobile_species": "cfg.analysis.mobile_species",
-        "cfg.hull.prune_window_eV": "cfg.plan.prune_window_eV"}
+        "cfg.hull.prune_window_eV": "cfg.plan.prune_window_eV",
+        "cfg.phonon.fc_order": "plan the step 'perturbative' (cfg.plan.target_steps)", "cfg.phonon.": "cfg.harmonic.",
+        "cfg.qha.": "cfg.quasiharmonic.", "cfg.fc3.": "cfg.perturbative.",
+        "cfg.hull.phonon_method": "cfg.terms.vibrational ('harmonic', 'quasiharmonic', 'H-TS', 'TI', ...)",
+        "cfg.hull.include_electronic": "cfg.terms.electronic", "run_pipeline": "heatup.screen(..., 'post_md') + heatup.evaluate"}
+REMOVED_OPTIONS = list(HINT)
 
 
 def migrate(path: str) -> None:

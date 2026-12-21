@@ -164,7 +164,7 @@ pytest                 # fast unit/analytic tests
 pytest -m slow         # end-to-end runs with ASE's EMT potential (Cu/Ag/Au), a few minutes
 ```
 
-Notebooks: `01_prepare`, `02_compute` (optional), `03_analysis`, `04_validation`.  Convention (enforced by `tests/test_notebooks.py`):
+Notebooks: `01_prepare`, `02_compute` (optional), `03_analysis`, `04_validation`.  Convention for these numbered notebooks (enforced by `tests/test_notebooks.py`; unnumbered ones such as `compare-Fv` are scratch):
 notebooks hold configuration and *visible loops* only - no `def`/`class`/`lambda`; tables and figures live in `heatup.analyze.report`,
 reference data in `heatup.validation`.
 

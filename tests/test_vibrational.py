@@ -40,7 +40,7 @@ def _write_harmonic(phase_dir, neg_depth=-5.0):
 
 
 def test_vocabulary_and_steps():
-    assert set(provenance.KINDS) == {"harmonic", "quasiharmonic", "anharmonic", "perturbative"}
+    assert set(provenance.KINDS) == {"harmonic", "quasiharmonic", "anharmonic", "perturbative", "thermodynamic_integration"}
     assert provenance.KINDS["perturbative"]["role"].startswith("DIAGNOSTIC")
     assert "anharmonic" not in ledger.STEPS                       # the QHA+ANH step is gone
     assert {"harmonic", "quasiharmonic", "perturbative"} <= set(ledger.STEPS)

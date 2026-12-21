@@ -3,11 +3,10 @@ import numpy as np
 import pytest
 
 from heatup import cfg
-from heatup.constants import H_MEV_FS
-from heatup.md_analysis import TrajData
-from heatup.structural_transition import transition_metrics, verdict
-from heatup.vdos import compute_vdos
-from heatup.vibthermo import ModeSet
+from heatup.analyze.gates import transition_verdict as verdict
+from heatup.analyze.thermo import ModeSet
+from heatup.analyze.trajectory import TrajData, compute_vdos, transition_metrics
+from heatup.core.config import H_MEV_FS
 
 
 def _traj(frac, cell, mom=None, dt=5.0, symbols=None, T=300.0):
@@ -58,7 +57,7 @@ def _stable_traj(n_t=1200, dt=5.0, shift=None, strain=None):
 
 
 def test_gate0_stable_crystal_passes():
-    cfg.gates.block_ps = 1.0
+    cfg.analysis.block_ps = 1.0
     m = transition_metrics(_stable_traj())
     st, why = verdict(m)
     assert st == "ok", why
@@ -66,7 +65,7 @@ def test_gate0_stable_crystal_passes():
 
 
 def test_gate0_collective_shift_removed_but_internal_displacement_fails():
-    cfg.gates.block_ps = 1.0
+    cfg.analysis.block_ps = 1.0
     # rigid translation of the whole crystal is NOT a transition
     st, _ = verdict(transition_metrics(_stable_traj(shift=np.array([0.1, 0.0, 0.0]))))
     assert st == "ok"
@@ -80,7 +79,7 @@ def test_gate0_collective_shift_removed_but_internal_displacement_fails():
 
 
 def test_gate0_cell_shear_and_volume():
-    cfg.gates.block_ps = 1.0
+    cfg.analysis.block_ps = 1.0
     shear = np.zeros((3, 3)); shear[0, 1] = 0.12
     st, why = verdict(transition_metrics(_stable_traj(strain=shear)))
     assert st == "fail" and any("shape" in w for w in why)

@@ -150,6 +150,10 @@ def steps_for(gates, model: "str | bool" = "harmonic", role: str = "target") -> 
     """Compute steps needed to evaluate *gates* with vibrational *model* (registry order).  A competing phase only
     serves the hull, so it needs just the hull's evidence (``THERMO_STEPS``).  Used by notebook 1 and by the one-call
     facade ``heatup.screen``; ``cfg.plan.target_steps`` / ``competitor_steps`` override it."""
+    from heatup.core.config import REQUESTS
+    bad = [g for g in gates if g not in REQUESTS]          # a typo must not silently mean "nothing to compute"
+    if bad:
+        raise ValueError(f"unknown gate(s) {bad}; choose from {list(REQUESTS)}")
     need = {"relax"}                                      # "relax" is no gate: it is always planned (see relax.optimize)
     if role == "target":
         for g in gates:

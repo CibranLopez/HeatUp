@@ -50,3 +50,14 @@ def test_prepare_plans_both_methods(tmp_path):
     cfg.md.min_cell_A = cfg.ti.min_cell_A = 10.0
     c = V.cost(["MgO/rocksalt", "HfO2/monoclinic"])
     assert c[0]["MD runs"] == 8 and [r["MD atoms"] for r in c] == [216, 96]
+
+
+def test_largest_errors_keeps_the_sign_of_the_largest_magnitude():
+    from heatup.validation import ERRORS, largest_errors
+    m, p = ERRORS
+    rows = [{"phase": "MgO", m: -1.0, p: 2.0}, {"phase": "MgO", m: 3.0, p: None}, {"phase": "Cu", m: -5.0, p: None}]
+    t = largest_errors(rows)
+    assert list(t.index) == ["MgO", "Cu"]
+    assert t.loc["MgO", m] == 3.0 and t.loc["MgO", p] == 2.0 and t.loc["Cu", m] == -5.0
+    assert t.loc["Cu", p] != t.loc["Cu", p]                      # no value: NaN
+

@@ -170,6 +170,9 @@ def _dotted(o: ScreenOptions) -> dict[str, Any]:
         if "." not in k:
             raise ValueError(f"config key {k!r} must be 'section.option'")
         d[k] = v
+    bad = [g for g in d.get("gates.enabled") or [] if g not in GATES]
+    if bad:
+        raise ValueError(f"unknown gate(s) {bad}; choose from {list(GATES)}")
     for k in d:                                                    # unknown names fail early, before any work
         sec, key = k.split(".", 1)
         if not hasattr(cfg, sec) or not hasattr(getattr(cfg, sec), key):

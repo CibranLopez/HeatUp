@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-NB = sorted(glob.glob(os.path.join(os.path.dirname(__file__), "..", "*.ipynb")))
+NB = sorted(glob.glob(os.path.join(os.path.dirname(__file__), "..", "[0-9][0-9]_*.ipynb")))   # the pipeline notebooks; others are scratch
 
 
 @pytest.mark.parametrize("path", NB)
@@ -15,7 +15,9 @@ def test_notebook_defines_nothing(path):
     for i, c in enumerate(nb["cells"]):
         if c["cell_type"] != "code":
             continue
-        tree = ast.parse("".join(c["source"]))
+        src = "".join(c["source"])
+        src = "\n".join("" if line.lstrip().startswith(("%", "!")) else line for line in src.splitlines())   # IPython magics
+        tree = ast.parse(src)
         bad = [type(n).__name__ for n in ast.walk(tree)
                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))]
         assert not bad, f"{os.path.basename(path)} cell {i} defines {bad}: move it into heatup/"

@@ -5,8 +5,8 @@ from ase.build import bulk
 from ase.io import write
 
 from heatup import cfg
-from heatup.generation import cell_multiplicities, enumerate_stoichiometries, generate, register_generator
-from heatup.phases import find_competing_phases, sanitize_label, subsystems
+from heatup.prepare.generation import cell_multiplicities, enumerate_stoichiometries, generate, register_generator
+from heatup.prepare.phases import find_competing_phases, sanitize_label, subsystems
 
 
 def put(root, mat, lab, atoms):

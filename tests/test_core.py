@@ -1,28 +1,28 @@
 """Pure-function tests: config forwarding, ModeSet thermodynamics, elastic moduli, supercells, hull."""
 import json
+import os
 
 import numpy as np
 import pytest
 
 from heatup import cfg, override
-from heatup.config import load_from_env, to_env, reset
-from heatup.constants import KB_MEV
-from heatup.elastic import moduli
-from heatup.structure import perpendicular_widths, supercell_reps
-from heatup.thermodynamic import hull_distance, hull_scan
-from heatup.vibthermo import ModeSet, interpolate_f_vib
+from heatup.analyze.hull import hull_distance, hull_scan
+from heatup.analyze.thermo import ModeSet, interpolate_f_vib
+from heatup.compute.static import moduli
+from heatup.core.config import KB_MEV, load_from_env, reset, to_env
+from heatup.core.layout import perpendicular_widths, supercell_reps
 
 
 # ---- config ----------------------------------------------------------------
 def test_config_roundtrip_through_env(monkeypatch):
     cfg.md.n_steps = 1234
-    cfg.gates.mobile_species = ["Li"]
+    cfg.analysis.mobile_species = ["Li"]
     env = to_env("X")
     reset()
     assert cfg.md.n_steps != 1234
     monkeypatch.setenv(*next(iter(env.items())))
     assert load_from_env()
-    assert cfg.md.n_steps == 1234 and cfg.gates.mobile_species == ["Li"]
+    assert cfg.md.n_steps == 1234 and cfg.analysis.mobile_species == ["Li"]
 
 
 def test_override_restores():
@@ -158,7 +158,7 @@ def test_hull_scan_temperature_crossing():
 
 def test_upper_triangular_is_exact_even_for_float_noise():
     from ase import Atoms
-    from heatup.structure import upper_triangular
+    from heatup.core.layout import upper_triangular
     cell = np.diag([4.0, 4.0, 5.0])
     cell[1, 0] = cell[0, 1] = 1.2e-15                                 # relaxation noise: ASE's NPT needs exact zeros
     a = Atoms("Cu2", cell=cell, scaled_positions=[[0, 0, 0], [.5, .5, .5]], pbc=True)
@@ -168,26 +168,31 @@ def test_upper_triangular_is_exact_even_for_float_noise():
 
 
 def test_normalize_force_and_forced():
-    from heatup.config import forced, normalize_force
+    from heatup.core.config import forced, normalize_force
     assert normalize_force(True) == ["all"] and normalize_force(False) == [] and normalize_force(None) == []
     assert normalize_force("md") == ["md"] and normalize_force(["relax", "md"]) == ["relax", "md"]
     cfg.run.force = ["md"]
     assert forced("md") and not forced("relax")
     assert forced("relax", True) and not forced("md", False)             # explicit argument wins
     cfg.run.force = ["all"]
-    assert all(forced(s) for s in ("relax", "elastic", "phonons", "qha", "md", "analysis"))
+    from heatup.core.ledger import STEPS
+    assert all(forced(s) for s in STEPS)
+    cfg.run.force = ["analysis"]                                          # a group: the three MD analyses
+    assert forced("vdos") and forced("transition") and forced("mdstats") and not forced("md")
 
 
 def test_force_unknown_step_or_gate_rejected():
-    from heatup import override
+    from heatup.core.ledger import steps_for
+    from heatup import screen
     with pytest.raises((ValueError, KeyError)):
-        with override(**{"gates.enabled": ["mechanical", "nonsense"]}):
-            from heatup.pipeline import run_pipeline
-            run_pipeline("/nonexistent/X/a", compute=False)
+        steps_for(["mechanical", "nonsense"])
+    with pytest.raises(ValueError):
+        screen("/nonexistent/X/a", "post_md", gates=["mechanical", "nonsense"], compute=False)
+    assert steps_for(["relax", "mechanical"]) == ["relax", "elastic"]
 
 
 def test_layout_lists_steps_and_sizes(tmp_path):
-    from heatup.report import layout
+    from heatup.analyze.report import layout
     d = tmp_path / "Cu" / "Fm-3m" / "relaxation"
     d.mkdir(parents=True)
     (d / "CONTCAR").write_text("x" * 2048)
@@ -199,23 +204,35 @@ def test_layout_lists_steps_and_sizes(tmp_path):
     assert "does not exist" in layout(str(tmp_path / "nope"))
 
 
-def test_fc3_config_and_manifest_isolation(tmp_path):
-    from heatup import manifest
-    assert cfg.phonon.fc_order == 2 and cfg.fc3.delta_A == 0.03
-    f = tmp_path / "CONTCAR"; f.write_text("x")
-    manifest.write_manifest(str(tmp_path), "phonons", None, [str(f)])
-    manifest.write_manifest(str(tmp_path), "qha", None, [str(f)])
-    manifest.write_manifest(str(tmp_path), "fc3", None, [str(f)])
-    # qha / fc3 used to overwrite phonons/manifest.json and invalidate each other
-    assert all(manifest.is_fresh(str(tmp_path), s, None, [str(f)]) for s in ("phonons", "qha", "fc3"))
-    cfg.fc3.delta_A = 0.05
-    assert manifest.is_fresh(str(tmp_path), "phonons", None, [str(f)])        # fc3 option: harmonic cache untouched
-    assert not manifest.is_fresh(str(tmp_path), "fc3", None, [str(f)])
+def test_each_level_has_its_own_record(tmp_path):
+    from heatup.core import ledger
+    from heatup.core.layout import PhaseDir
+    assert cfg.perturbative.order == 3 and cfg.perturbative.delta_A == 0.03
+    ph = PhaseDir(str(tmp_path / "Cu" / "Fm-3m"))
+    os.makedirs(ph.relax_dir)
+    with open(ph.contcar, "w") as fh:
+        fh.write("x")
+    levels = ("harmonic", "quasiharmonic", "perturbative")
+    for s in levels:
+        ledger.record(ph, s)
+    # one folder and one record per level: they used to overwrite phonons/manifest.json and invalidate each other
+    assert len({os.path.dirname(ledger._record_file(ledger.STEPS[s].where(ph, None), s)) for s in levels}) == 3
+    assert all(ledger.is_fresh(ph, s) for s in levels)
+    cfg.perturbative.delta_A = 0.05
+    assert ledger.is_fresh(ph, "harmonic") and ledger.is_fresh(ph, "quasiharmonic")     # fc3 option: harmonic caches untouched
+    assert not ledger.is_fresh(ph, "perturbative")
+    cfg.harmonic.delta_A = 0.02
+    assert not ledger.is_fresh(ph, "quasiharmonic")                                      # built on the harmonic settings
+    with open(ph.contcar, "w") as fh:
+        fh.write("y")                                                                    # a new input invalidates every level
+    cfg.perturbative.delta_A, cfg.harmonic.delta_A = 0.03, 0.01
+    assert not any(ledger.is_fresh(ph, s) for s in levels)
 
 
 def test_linewidth_statistics_and_summary():
     import numpy as np
-    from heatup.fc3 import anharmonic_summary, linewidth_statistics
+    from heatup.analyze.thermo import perturbative_summary as anharmonic_summary
+    from heatup.compute.perturbative import linewidth_statistics
     freq = np.array([[0.0, 4.0, 8.0], [2.0, 4.0, 8.0]])
     gamma = np.array([[0.0, 0.4, 0.8], [0.2, 0.4, 0.8]])                 # gamma/nu = 0.1 everywhere (except the Gamma modes)
     s = linewidth_statistics(freq, gamma, np.array([1.0, 3.0]), min_freq_THz=0.5)
@@ -232,7 +249,7 @@ def test_linewidth_statistics_and_summary():
 
 def test_resolve_supercell_none_means_as_needed(caplog):
     import numpy as np
-    from heatup.structure import resolve_supercell
+    from heatup.core.layout import resolve_supercell
     cell = np.diag([3.6, 3.6, 3.6])
     kw = dict(auto_min_length=10.8)
     assert resolve_supercell(cell, 4, **kw) == (3, 3, 3)                       # everything None -> the step's own default
@@ -250,21 +267,24 @@ def test_resolve_supercell_none_means_as_needed(caplog):
         resolve_supercell(cell, 4, supercell=(2, 2), **kw)
 
 
-def test_sizing_defaults_are_none():
-    for sec in (cfg.phonon, cfg.fc3):
-        assert sec.supercell is None and sec.min_length_A is None and sec.max_atoms is None
-    assert cfg.md.supercell is None and cfg.md.min_cell_A is None and cfg.md.max_atoms is None
+def test_sizing_defaults():
+    """Documented defaults (config.py): harmonic 3x3x3; fc3 as needed; MD >= 25 A wide (converged diffusivities), <= 1500 atoms."""
+    assert cfg.harmonic.supercell == (3, 3, 3) and cfg.harmonic.min_length_A is None and cfg.harmonic.max_atoms is None
+    p = cfg.perturbative
+    assert p.supercell is None and p.min_length_A is None and p.max_atoms is None
+    assert cfg.md.supercell is None and cfg.md.min_cell_A == 25.0 and cfg.md.max_atoms == 1500
 
 
 def test_md_cell_explicit_supercell_and_cache(tmp_path):
     from ase.build import bulk
     from ase.io import write
-    from heatup.md import build_md_cell
-    from heatup.paths import PhaseDir
+    from heatup.core.layout import PhaseDir
+    from heatup.prepare.export import build_md_cell
     d = tmp_path / "Cu" / "Fm-3m"
     (d / "relaxation").mkdir(parents=True)
     write(str(d / "relaxation" / "CONTCAR"), bulk("Cu", "fcc", a=3.61, cubic=True), format="vasp")
     ph = PhaseDir(str(d))
+    cfg.md.min_cell_A = cfg.md.max_atoms = None
     assert len(build_md_cell(ph)) == 4 * 5 ** 3                                   # all None -> built-in 15 A
     cfg.md.supercell = (2, 2, 2)
     assert len(build_md_cell(ph)) == 32                                           # explicit request invalidates the cached cell

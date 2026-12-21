@@ -41,7 +41,7 @@ def make_phase(root, tag, h0, n_atoms=1, files=None, plan_options=None):
 def test_registry_is_consistent():
     for key, term in C.TERMS.items():
         assert term.default in [m.name for m in term.models], key
-        assert term.models[0].name == "off", f"{key}: first model must be 'off'"
+        assert term.models[0].name is False, f"{key}: first model must be False (term not included)"
         for m in term.models:
             if m.func:
                 mod, fn = m.func.split(":")
@@ -54,35 +54,36 @@ def test_registry_is_consistent():
                 assert t in C.TERMS and all(a in [x.name for x in C.TERMS[t].models] for a in allowed)
     for key in C.TERMS:
         assert hasattr(cfg.terms, key), f"cfg.terms has no field {key}"
-    assert set(ledger.THERMO_STEPS) == {m.name.upper() for m in C.TERMS["vibrational"].models}
+    vib = {C.model_key(m.name): m for m in C.TERMS["vibrational"].models}
+    assert set(ledger.THERMO_STEPS) == set(vib)
+    for k, m in vib.items():                                         # the planner and the registry ask for the same steps
+        assert tuple(ledger.THERMO_STEPS[k]) == tuple(m.steps), k
 
 
 # ---------------------------------------------------------------- precedence ---------------------------------
-def test_defaults_keep_current_behaviour():
-    assert C.resolve() == {"vibrational": "HA", "anharmonic": "off", "electronic": "dos", "magnetic": "ihj",
-                           "configurational": "ideal", "orientational": "off", "defects": "off"}
+def test_defaults():
+    assert C.resolve() == {"vibrational": "harmonic", "electronic": False, "magnetic": False,
+                           "configurational": False, "orientational": False, "defects": False}
 
 
 def test_precedence(tmp_path):
-    ph = make_phase(str(tmp_path), "M/a", 0.0, plan_options={"terms.vibrational": "QHA", "terms.configurational": "enumerated",
-                                                              "hull.phonon_method": "QHA"})
-    assert C.resolve(ph)["vibrational"] == "QHA" and C.resolve(ph)["configurational"] == "enumerated"   # as prepared
-    cfg.hull.phonon_method = "HA"                                    # legacy switch beats the plan
-    assert C.resolve(ph)["vibrational"] == "HA"
-    cfg.terms.vibrational = "VDOS"                                   # cfg.terms beats the legacy switch
-    assert C.resolve(ph)["vibrational"] == "VDOS"
+    ph = make_phase(str(tmp_path), "M/a", 0.0, plan_options={"terms.vibrational": "quasiharmonic",
+                                                              "terms.configurational": "enumerated"})
+    assert C.resolve(ph)["vibrational"] == "quasiharmonic" and C.resolve(ph)["configurational"] == "enumerated"   # as prepared
+    cfg.terms.vibrational = "H-TS"                                   # cfg.terms beats the plan
+    assert C.resolve(ph)["vibrational"] == "H-TS"
     assert C.resolve(ph, vibrational="ZPE")["vibrational"] == "ZPE"  # explicit argument beats everything
-    assert ledger.phonon_method(ph) == "VDOS" and ledger.phonon_method(ph, "QHA") == "QHA"
+    assert ledger.vibrational_model(ph) == "h-ts" and ledger.vibrational_model(ph, "QHA") == "quasiharmonic"
     heatup.reset()
-    cfg.hull.include_electronic = False                              # legacy booleans: False = off
-    assert C.resolve()["electronic"] == "off"
     cfg.terms.electronic = "dos"
     assert C.resolve()["electronic"] == "dos"
 
 
-def test_names_are_case_insensitive_and_validated():
-    cfg.terms.vibrational = "qha"
-    assert C.resolve()["vibrational"] == "QHA"
+def test_old_names_are_read_and_unknown_ones_rejected():
+    for old, new in (("qha", "quasiharmonic"), ("HA", "harmonic"), ("VDOS", "H-TS"), ("anharmonic", "H-TS"), ("off", False)):
+        cfg.terms.vibrational = old
+        assert C.resolve()["vibrational"] == new, old
+    assert C.canonical("terms.vibrational", "VDOS") == "H-TS"
     cfg.terms.vibrational = "nonsense"
     with pytest.raises(ValueError, match="choose from"):
         C.resolve()
@@ -92,110 +93,121 @@ def test_names_are_case_insensitive_and_validated():
 
 def test_only_switches_everything_else_off():
     cfg.terms.only(configurational="ideal")
-    assert C.resolve() == {"vibrational": "off", "anharmonic": "off", "electronic": "off", "magnetic": "off",
-                           "configurational": "ideal", "orientational": "off", "defects": "off"}
+    assert C.resolve() == {"vibrational": False, "electronic": False, "magnetic": False,
+                           "configurational": "ideal", "orientational": False, "defects": False}
     with pytest.raises(ValueError):
         cfg.terms.only(nonsense="x")
+    cfg.terms.only(vibrational="nonsense")
     with pytest.raises(ValueError):
-        cfg.terms.only(vibrational="nonsense")
-    assert ledger.phonon_method(None) == "OFF"
+        C.resolve()
+    cfg.terms.only()
+    assert ledger.vibrational_model(None) is False
 
 
 # ---------------------------------------------------------------- rules --------------------------------------
-def test_anharmonic_requires_qha():
-    cfg.terms.vibrational, cfg.terms.anharmonic = "HA", "isochore"
+def test_requirements_are_enforced(monkeypatch):
+    """A model that requires another term's model cannot be assembled without it (none does today: tested with a stub)."""
+    stub = C.Model("needs_qha", "heatup.analyze.thermo:f_conf", "F_stub", requires=(("vibrational", ("quasiharmonic",)),))
+    term = C.TERMS["defects"]
+    monkeypatch.setitem(C.TERMS, "defects", C.Term(term.key, term.label, term.default, term.models + (stub,)))
+    cfg.terms.only(vibrational="harmonic", defects="needs_qha")
     assert any(l == "error" for l, _ in C.check())
     with pytest.raises(ValueError, match="requires vibrational"):
         C.assemble()
-    names = [n for n, _ in C.assemble(drop_invalid=True)._contrib]
-    assert "F_anh" not in names                                      # diagnostics may drop it, never silently
-    cfg.terms.vibrational = "QHA"
+    assert "F_stub" not in [n for n, _ in C.assemble(drop_invalid=True)._contrib]      # diagnostics may drop it, never silently
+    cfg.terms.vibrational = "quasiharmonic"
     assert not any(l == "error" for l, _ in C.check())
-    assert "F_anh" in [n for n, _ in C.assemble()._contrib]
+    assert "F_stub" in [n for n, _ in C.assemble()._contrib]
 
 
 def test_warnings():
-    cfg.terms.only(vibrational="off", orientational="rotors")
+    cfg.terms.only(vibrational=False, orientational="rotors")
     assert any("libration" in m for l, m in C.check() if l == "warn")
-    cfg.terms.only(vibrational="VDOS")
+    cfg.terms.only(vibrational="H-TS")
     assert any("experimental" in m for l, m in C.check() if l == "warn")
-    cfg.terms.only(orientational="rotors", configurational="enumerated", vibrational="HA")
+    cfg.terms.only(orientational="rotors", configurational="enumerated", vibrational="harmonic")
     assert any("ONCE" in m for l, m in C.check())
     cfg.terms.only(configurational="ideal", defects="pairs")
     assert any("vacancies" in m for l, m in C.check())
     heatup.reset()
-    assert all(l != "warn" for l, _ in C.check())                    # the defaults are quiet (notes only)
+    assert all(l != "warn" for l, _ in C.check())                    # the defaults are quiet
 
 
 # ---------------------------------------------------------------- what a selection needs ---------------------
 def test_required_steps():
-    assert C.required_steps(C.resolve(vibrational="off", electronic="off")) == ()
-    cfg.terms.vibrational = "QHA"
-    cfg.terms.anharmonic = "isochore"
-    assert C.required_steps() == ("qha", "anharmonic")               # registry (execution) order
-    cfg.terms.only(vibrational="VDOS")
+    assert C.required_steps(C.resolve(vibrational=False)) == ()
+    cfg.terms.vibrational = "quasiharmonic"
+    assert C.required_steps() == ("quasiharmonic",)
+    cfg.terms.vibrational = "TI_quantum"
+    assert C.required_steps() == ("harmonic", "md", "frenkel_ladd")  # registry (execution) order
+    cfg.terms.only(vibrational="H-TS")
     assert C.required_steps() == ("md",)
     assert C.required_steps(exclude=("vibrational",)) == ()
 
 
 def test_planner_uses_the_selection(tmp_path):
-    cfg.terms.vibrational, cfg.terms.anharmonic = "QHA", "isochore"
+    cfg.terms.vibrational = "TI"
     for role in ("target", "competitor"):                            # the SAME terms for every phase
-        steps = ledger.steps_for(["thermodynamic"], ledger.phonon_method(None), role)
-        assert "qha" in steps and "anharmonic" in steps, role
+        steps = ledger.steps_for(["thermodynamic"], ledger.vibrational_model(None), role)
+        assert "md" in steps and "frenkel_ladd" in steps, role
     cfg.terms.only(configurational="ideal")                          # no calculation beyond the relaxation
-    assert ledger.steps_for(["thermodynamic"], ledger.phonon_method(None), "target") == ["relax"]
-    # notebook 3 follows what notebook 1 prepared
-    ph = make_phase(str(tmp_path), "M/p", 0.0, plan_options={"terms.vibrational": "QHA", "terms.anharmonic": "isochore"})
-    heatup.reset()                                                   # cfg.terms all None
-    assert "anharmonic" in ledger.gate_steps("thermodynamic", "QHA", ph)
-    assert "anharmonic" not in ledger.gate_steps("thermodynamic", "QHA", None)
+    assert ledger.steps_for(["thermodynamic"], ledger.vibrational_model(None), "target") == ["relax"]
 
 
 def test_plan_stores_every_term_and_conflicts_are_flagged():
-    cfg.terms.vibrational = "QHA"
+    cfg.terms.vibrational = "quasiharmonic"
     opts = C.plan_options()
-    assert opts["terms.vibrational"] == "QHA" and set(opts) == {f"terms.{k}" for k in C.TERMS}
-    existing = ledger.Plan(steps=["relax", "qha"], options={"terms.vibrational": "HA", "terms.configurational": "ideal"})
-    conf = ledger.plan_conflicts(existing, ["relax", "qha"], {"terms.vibrational": "QHA", "terms.configurational": "ideal"})
-    assert conf == {"terms.vibrational": ("HA", "QHA")}
+    assert opts["terms.vibrational"] == "quasiharmonic" and set(opts) == {f"terms.{k}" for k in C.TERMS}
+    existing = ledger.Plan(steps=["relax", "quasiharmonic"],
+                           options={"terms.vibrational": "harmonic", "terms.configurational": "ideal"})
+    conf = ledger.plan_conflicts(existing, ["relax", "quasiharmonic"],
+                                 {"terms.vibrational": "quasiharmonic", "terms.configurational": "ideal"})
+    assert conf == {"terms.vibrational": ("harmonic", "quasiharmonic")}
+    same = ledger.plan_conflicts(existing, ["relax"], {"terms.vibrational": "HA", "terms.configurational": "ideal"})
+    assert same == {}                                                # an old and a new name of one model are no conflict
 
 
 # ---------------------------------------------------------------- assembling ----------------------------------
 def test_assembler_contains_exactly_the_selected_terms():
-    assert [n for n, _ in C.assemble()._contrib] == ["F_vib[HA]", "F_el", "F_mag", "F_conf"]      # today's behaviour
-    cfg.terms.only(vibrational="QHA", configurational="enumerated", orientational="rotors", defects="pairs")
-    assert [n for n, _ in C.assemble()._contrib] == ["F_vib[QHA]", "F_conf[enumerated]", "F_orientational", "F_defects"]
+    assert [n for n, _ in C.assemble()._contrib] == ["F_vib[harmonic]"]                          # the defaults
+    cfg.terms.only(vibrational="quasiharmonic", configurational="enumerated", orientational="rotors", defects="pairs")
+    assert [n for n, _ in C.assemble()._contrib] == ["F_vib[quasiharmonic]", "F_conf[enumerated]", "F_orientational",
+                                                     "F_defects"]
     cfg.terms.only()
     assert C.assemble()._contrib == []                                # G = H0: the 0 K hull
-    assert [n for n, _ in thermo.build_assembler(method="QHA")._contrib] == ["F_vib[QHA]"]
+    cfg.terms.only(electronic="dos", magnetic="ihj", configurational="ideal")
+    assert [n for n, _ in C.assemble()._contrib] == ["F_el", "F_mag", "F_conf"]
 
 
 def test_zero_point_only(tmp_path, monkeypatch):
     class Modes:
         def zpe(self):
             return 0.123
-    monkeypatch.setattr(thermo, "load_ha", lambda p: {"modes": Modes(), "imag_fraction": 0.0})
+    monkeypatch.setattr(thermo, "load_harmonic", lambda p: {"modes": Modes(), "imag_fraction": 0.0})
     ph = make_phase(str(tmp_path), "M/z", -1.0)
     cfg.terms.only(vibrational="ZPE")
     res = thermo.free_energy(ph, [0.0, 500.0, 1000.0])
     assert np.allclose(res["G_eV_per_atom"], -1.0 + 0.123)            # H0 + ZPE, flat in T
 
 
-def test_forced_method_drops_terms_that_lose_their_requirements(tmp_path, monkeypatch):
-    monkeypatch.setattr(thermo, "f_vib_vdos", lambda p, T: np.zeros_like(T))
-    cfg.terms.vibrational, cfg.terms.anharmonic = "QHA", "isochore"
-    names = [n for n, _ in thermo.build_assembler(method="VDOS")._contrib]       # the hull's VDOS overlay
-    assert "F_vib[VDOS]" in names and "F_anh" not in names
+def test_explicit_model_overrides_the_selection(tmp_path, monkeypatch):
+    monkeypatch.setattr(thermo, "load_harmonic", lambda p: None)
+    import heatup.analyze.hts as hts
+    monkeypatch.setattr(hts, "f_vib_hts", lambda p, T: np.full(len(np.atleast_1d(T)), -0.5))
+    monkeypatch.setattr(hts, "flags", lambda p: [])
+    ph = make_phase(str(tmp_path), "M/o", -1.0)
+    cfg.terms.vibrational = "harmonic"
+    res = thermo.free_energy(ph, [300.0], model="H-TS")              # e.g. the hull's MD overlay
+    assert res["method"] == "H-TS" and np.allclose(res["G_eV_per_atom"], -1.5)
 
 
 # ---------------------------------------------------------------- reporting -----------------------------------
 def test_describe_and_inventory(tmp_path, capsys):
     rows = C.describe()
-    assert [r["term"] for r in rows] == list(C.TERMS) and rows[0]["compute steps"] == "phonons"
+    assert [r["term"] for r in rows] == list(C.TERMS) and rows[0]["compute steps"] == "harmonic"
     C.show(settings=True)
     out = capsys.readouterr().out
-    assert "vibrational" in out and "cfg.phonon" in out and "compute steps for every phase: relax, phonons" in out
+    assert "vibrational" in out and "cfg.harmonic" in out and "compute steps for every phase: relax, harmonic" in out
     cfg.terms.only(configurational="ideal")
     a = make_phase(str(tmp_path), "M/a", 0.0, files={"disorder/site_occupancies.json": {"sites": [{"species": {"A": 1.0}}]}})
     b = make_phase(str(tmp_path), "M/b", 0.0)
@@ -207,7 +219,7 @@ def test_describe_and_inventory(tmp_path, capsys):
 # ---------------------------------------------------------------- a hull of configurational entropy only -----
 def test_hull_with_configurational_entropy_only(tmp_path):
     """A, B, an ordered AB (stable at 0 K) and a disordered AB (higher in energy, ideal mixing on one A/B site).
-    With vibrational='off' the free energy is H0 - T S_conf: the disordered phase enters the hull at high T."""
+    With vibrational=False the free energy is H0 - T S_conf: the disordered phase enters the hull at high T."""
     from pymatgen.analysis.phase_diagram import PDEntry, PhaseDiagram
     from pymatgen.core import Composition
     root = str(tmp_path)
@@ -242,13 +254,13 @@ def test_hull_with_configurational_entropy_only(tmp_path):
 
 def test_project_selection_follows_the_plans_and_flags_disagreement(tmp_path):
     root = str(tmp_path)
-    a = make_phase(root, "M/a", 0.0, plan_options={"terms.vibrational": "QHA", "terms.anharmonic": "isochore"})
-    b = make_phase(root, "M/b", 0.0, plan_options={"terms.vibrational": "QHA", "terms.anharmonic": "isochore"})
+    a = make_phase(root, "M/a", 0.0, plan_options={"terms.vibrational": "quasiharmonic"})
+    b = make_phase(root, "M/b", 0.0, plan_options={"terms.vibrational": "QHA"})              # old name of the same model
     sel, diff = C.project_selection([a, b])
-    assert sel["vibrational"] == "QHA" and sel["anharmonic"] == "isochore" and diff == {}        # as prepared
-    c = make_phase(root, "M/c", 0.0, plan_options={"terms.vibrational": "HA"})
+    assert sel["vibrational"] == "quasiharmonic" and diff == {}       # as prepared
+    c = make_phase(root, "M/c", 0.0, plan_options={"terms.vibrational": "harmonic", "terms.configurational": "ideal"})
     sel, diff = C.project_selection([a, b, c])
-    assert diff == {"vibrational": ["HA", "QHA"], "anharmonic": ["isochore", "off"]}
+    assert diff == {"vibrational": ["harmonic", "quasiharmonic"], "configurational": [False, "ideal"]}
     cfg.terms.vibrational = "ZPE"                                    # an explicit choice overrides every plan
     assert C.project_selection([a, b, c])[1].get("vibrational") is None
     rows = C.inventory([a])                                          # each phase with its OWN selection (cfg.terms still ZPE)
@@ -258,8 +270,8 @@ def test_project_selection_follows_the_plans_and_flags_disagreement(tmp_path):
 def test_show_reads_the_database(tmp_path, capsys):
     root = str(tmp_path)
     cfg.phases.database_root = root
-    make_phase(root, "M/a", 0.0, plan_options={"terms.vibrational": "QHA"})
-    make_phase(root, "M/b", 0.0, plan_options={"terms.vibrational": "HA"})
+    make_phase(root, "M/a", 0.0, plan_options={"terms.vibrational": "quasiharmonic"})
+    make_phase(root, "M/b", 0.0, plan_options={"terms.vibrational": "harmonic"})
     C.show(settings=False)
     out = capsys.readouterr().out
     assert "different vibrational models" in out

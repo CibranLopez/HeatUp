@@ -253,6 +253,23 @@ def compare(names) -> list[dict]:
     return rows
 
 
+ERRORS = ("method error (H-TS - TI)", "potential error (TI - exp.)")
+
+
+def largest_errors(rows: list[dict]):
+    """Per phase, the largest error of each kind (signed, the value of largest magnitude over the temperatures) of
+    :func:`compare`'s rows, meV/atom (``pandas.DataFrame``, one row per phase; ``None`` where a phase has no value)."""
+    import pandas as pd
+    out = {}
+    for name in dict.fromkeys(r["phase"] for r in rows):
+        out[name] = {}
+        for k in ERRORS:
+            v = np.array([r[k] for r in rows if r["phase"] == name and r.get(k) is not None], float)
+            v = v[np.isfinite(v)]
+            out[name][k] = float(v[np.argmax(np.abs(v))]) if v.size else None
+    return pd.DataFrame.from_dict(out, orient="index", columns=list(ERRORS)).rename_axis("phase")
+
+
 def entropies(names) -> list[dict]:
     """S(298 K) in J/(mol K) per formula unit: the part of the comparison that does not involve H(T)."""
     rows = []
