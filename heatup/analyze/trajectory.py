@@ -319,31 +319,40 @@ def compute_vdos(td: TrajData, max_lag_ps: float | None = None) -> dict:
 
 
 def symmetry_break(f_mean: np.ndarray, f_ref: np.ndarray, cell: np.ndarray,
-                   numbers: np.ndarray, max_ops: int = 200, symprec: float = 1e-3):
+                   numbers: np.ndarray, max_ops: int = 200, symprec: float = 1e-3, cell_ref: np.ndarray | None = None):
     """rms mismatch (A) between a structure and its images under the symmetry
     operations of the ideal reference structure ``f_ref`` (worst operation).
 
+    The operations are those of ``f_ref`` in ITS cell ``cell_ref`` (default ``cell``).  The averaged cell of an MD run is
+    never exactly symmetric: looked for in it, all operations but the translations are lost and a transformed crystal
+    passes the test.  Distances are measured in ``cell``; a rigid shift of the crystal does not count.  At most *max_ops*
+    operations are tried, among them every rotation.
+
     Returns ``(amplitude_A, n_ops)``; (nan, 0) if spglib is unavailable.
     """
+    cell_ref = cell if cell_ref is None else cell_ref
     try:
         import spglib
-        sym = spglib.get_symmetry((cell, f_ref % 1.0, numbers), symprec=symprec)
+        sym = spglib.get_symmetry((cell_ref, f_ref % 1.0, numbers), symprec=symprec)
         rots, trans = sym["rotations"], sym["translations"]
     except Exception:  # noqa: BLE001
         return float("nan"), 0
     n_ops = len(rots)
     idx = np.arange(n_ops)
     if n_ops > max_ops:
-        idx = np.unique(np.linspace(0, n_ops - 1, max_ops).astype(int))
+        first = np.unique(rots.reshape(n_ops, 9), axis=0, return_index=True)[1]              # one of every rotation
+        idx = np.union1d(first, np.linspace(0, n_ops - 1, max(1, max_ops - len(first))).astype(int))
     same = numbers[:, None] == numbers[None, :]
     worst = 0.0
     for k in idx:
         fp = f_mean @ rots[k].T + trans[k]
         d = fp[:, None, :] - f_mean[None, :, :]
         d -= np.round(d)
-        dist = np.linalg.norm(d @ cell, axis=-1)
-        dist = np.where(same, dist, np.inf)
-        worst = max(worst, float(np.sqrt((dist.min(axis=1) ** 2).mean())))
+        d = d @ cell
+        near = np.where(same, (d ** 2).sum(-1), np.inf).argmin(axis=1)
+        v = d[np.arange(len(near)), near]
+        v = v - v.mean(axis=0)                                  # rigid shift
+        worst = max(worst, float(np.sqrt((v ** 2).sum(-1).mean())))
     return worst, int(n_ops)
 
 
@@ -386,8 +395,8 @@ def transition_metrics(td: TrajData, mobile: list[str] | None = None) -> dict:
     from ase.data import atomic_numbers
     numbers = np.array([atomic_numbers[x] for x in p.symbols])
     ideal = td.frac[0]                       # frame 0 of the run = relaxed, symmetric supercell
-    sb0, n_ops = symmetry_break(f0, ideal, hm, numbers)
-    sb1, _ = symmetry_break(f1, ideal, hm, numbers)
+    sb0, n_ops = symmetry_break(f0, ideal, hm, numbers, cell_ref=td.cell[0])
+    sb1, _ = symmetry_break(f1, ideal, hm, numbers, cell_ref=td.cell[0])
 
     # DACF relative to the first-block mean (diagnostic)
     uc = (u - f0[None]) @ hm

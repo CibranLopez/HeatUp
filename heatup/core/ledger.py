@@ -74,6 +74,7 @@ class Step:
     per_T: bool = False                                 # one run per MD temperature
     group: str | None = None                            # ``cfg.run.force`` group name
     partial: tuple = ()                                 # files that show a started-but-unfinished run
+    version: int = 1                                    # raise it when a correction of the code changes the result: older ones are then stale
 
 
 CALC_KEYS = ("calc.backend", "calc.dtype", "calc.dispersion")        # + calc.model (per material)
@@ -96,7 +97,7 @@ STEPS: dict[str, Step] = {s.name: s for s in [
          _CONTCAR, needs=("relax",), tier=2, sections=("md",), per_T=True, partial=("output.traj",)),
     Step("frenkel_ladd", "heatup.compute.ti:run_frenkel_ladd", lambda p, T: p.ti_dir, ("frenkel_ladd.json",),
          _CONTCAR, needs=("relax",), tier=2,
-         keys=("ti.T_ref", "ti.timestep_fs", "ti.T_tau_fs", "ti.hydrostatic", "ti.npt_steps", "ti.equil_steps",
+         keys=("ti.T_ref", "ti.reference", "ti.timestep_fs", "ti.T_tau_fs", "ti.hydrostatic", "ti.npt_steps", "ti.equil_steps",
                "ti.sample_stride", "ti.switch_equil_steps", "ti.switch_steps", "ti.spring_equil_steps", "ti.n_repeats",
                "ti.supercell", "ti.min_cell_A", "ti.max_atoms", "ti.min_cell_floor_A", "ti.seed", "md.timestep_fs",
                "md.pressure_GPa")),
@@ -109,7 +110,8 @@ STEPS: dict[str, Step] = {s.name: s for s in [
          keys=("analysis.equil_ps", "analysis.stride", "analysis.vdos_max_lag_ps")),
     Step("transition", "heatup.analyze.trajectory:run_transition", lambda p, T: p.md_run(T), ("transition.json",),
          _MD_SOURCE, needs=("md",), tier=3, calc=False, per_T=True, group="analysis",
-         keys=("analysis.equil_ps", "analysis.stride", "analysis.block_ps", "analysis.mobile_species")),
+         keys=("analysis.equil_ps", "analysis.stride", "analysis.block_ps", "analysis.mobile_species"),
+         version=2),                                        # 2: symmetry operations taken in the starting cell
 ]}
 COMPUTE_STEPS = tuple(n for n, s in STEPS.items() if s.tier < 3)
 ANALYSIS_STEPS = tuple(n for n, s in STEPS.items() if s.tier == 3)
@@ -178,6 +180,8 @@ def fingerprint(step: str, material: str | None = None, calc: bool = True) -> di
         fp[dotted] = snap[sec][key]
     if spec.calc and calc:
         fp["calc.model"] = cfg.calc.model_for(material)
+    if spec.version > 1:
+        fp["code_version"] = spec.version
     return fp
 
 
@@ -307,6 +311,8 @@ def diff(phase, step: str, T: float | None = None, calc: bool = True) -> dict:
     for k, v in fingerprint(step, phase.material, calc).items():
         if step == "md" and k == "md.n_steps" and (sf.get(k) or 0) > v:
             continue                                         # a run that was continued (extend_md) is the same run, only longer
+        if k == "ti.reference" and k not in sf and v != "phonons":
+            continue                                         # anchors of earlier versions (Einstein crystal): the same free energy
         if sf.get(k) != v and not (step == "md" and k in _MD_CELL_SIZE and _same_md_cell(phase, T)):
             diffs[k] = (sf.get(k), v)
     for p in spec.inputs(phase, T):
@@ -432,6 +438,7 @@ def plan_conflicts(existing: Plan, steps, options: dict) -> dict:
     The terms of a phase that was only relaxed (a 0 K hull) are free: a later hull with a free energy may choose them."""
     from heatup.core.contributions import canonical                # old and new names of one model are no conflict
     common = [s for s in steps if s in existing.steps]
+    options = {k: v for k, v in options.items() if k != "ti.reference"}      # any reference gives the same free energy
     out = {k: (existing.options[k], options[k]) for k in sorted(plan_options(common))
            if k in existing.options and k in options and existing.options[k] != options[k]}
     if _only_relaxed(existing):

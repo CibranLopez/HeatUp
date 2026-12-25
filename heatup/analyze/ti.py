@@ -4,14 +4,20 @@ Exact CLASSICAL Gibbs energy of the interatomic potential, without a phonon pict
 branches and strong anharmonicity), in two pieces:
 
 1. **anchor** (compute step ``frenkel_ladd``, :mod:`heatup.compute.ti`): absolute G at ONE temperature ``ti.T_ref``.
-   NPT at T_ref -> mean cell V; NVT at V -> mean positions r0 and one spring constant per species
-   (k = 3 kT / <|u|^2>); then the potential U is switched into an Einstein crystal U_E and back
+   NPT at T_ref -> mean cell V; NVT at V -> mean positions r0 and a harmonic reference U_E built from that same run
+   (``ti.reference``, see below); then the potential U is switched into U_E and back
    (H(lambda) = (1-lambda) U + lambda U_E, Langevin BAOAB, smooth lambda(t))::
 
        F(T_ref, V) = F_E  -  (W_forward - W_backward) / 2          dissipation = (W_forward + W_backward) / 2
        G(T_ref)    = [F + P V] / N
 
-   The springs act on displacements relative to the centre of mass (U_E = 1/2 sum k_i |u_i - u_cm|^2), so both
+   Reference: the **phonons of the MD** (:class:`PhononReference`: force constants that reproduce the forces of the run,
+   one dynamical matrix per wave vector of the supercell; positive also where the static crystal has imaginary branches)
+   or an **Einstein crystal** (:class:`EinsteinReference`: one spring per species, k = 3 kT / <|u|^2>).  The converged free
+   energy is the same; the closer reference dissipates less and scatters less for the same ``ti.switch_steps``.  Both bind
+   every atom to its site, so neither can be used where atoms hop.  :func:`choose_reference` decides.
+
+   Both act on displacements relative to the centre of mass, so both
    Hamiltonians are translation invariant: no centre-of-mass singularity and no correction term.  Free energies are
    "internal" (3N - 3 degrees of freedom, centre of mass removed), the same convention as the MD (``Stationary``).
 
@@ -22,7 +28,7 @@ branches and strong anharmonicity), in two pieces:
 
    Finite size: both pieces are corrected to leading order in 1/N, so that they refer to 3 modes per atom like every other
    model.  H: the atoms hold 3N - 3 quadratic degrees of freedom and the fluctuating cell 6 more (``terms.md_dof``).
-   G(T_ref): the 3 modes of the resting centre of mass are added back at the mean frequency of the Einstein crystal.
+   G(T_ref): the 3 modes of the resting centre of mass are added back at the mean frequency of the reference.
 
    H(T) is piecewise linear between the data points and integrated exactly; the classical limit H(0) = H0 (relaxed
    enthalpy) is the node at 0 K, so G(0) = H0.  No extrapolation: the hull's temperatures must lie inside the data.
@@ -73,6 +79,7 @@ class EinsteinReference:
     r0: np.ndarray            # (N, 3) A
     k: np.ndarray             # (N,) eV/A^2
     masses: np.ndarray        # (N,) amu
+    kind = "einstein"
 
     def __post_init__(self):
         self.r0 = np.asarray(self.r0, float)
@@ -90,6 +97,9 @@ class EinsteinReference:
         f = -kw + (self.masses[:, None] / self.masses.sum()) * kw.sum(0)
         return e, f
 
+    def free_energy(self, T: float) -> float:
+        return einstein_free_energy(self.masses, self.k, T)
+
 
 def einstein_free_energy(masses_amu, k_eV_A2, T: float) -> float:
     """Classical free energy (eV, whole cell) of :class:`EinsteinReference` with the centre of mass removed:
@@ -106,6 +116,177 @@ def einstein_free_energy(masses_amu, k_eV_A2, T: float) -> float:
     w = np.sqrt(ev[1:] * EV_PER_A2_AMU_TO_S2)                     # rad/s
     kT = KB_EV * T
     return 3.0 * kT * float(np.log(HBAR_EV_S * w / kT).sum())
+
+
+@dc.dataclass
+class PhononReference:
+    """Harmonic crystal with one dynamical matrix per wave vector q of the supercell:  U_E = 1/2 sum_q x_q^+ D(q) x_q / Nc,
+    x = sqrt(m) (r - r0).  Atoms are ordered as ``unit.repeat(reps)`` gives them (cell by cell).  The three uniform
+    translations have zero frequency, so U_E does not depend on the centre of mass."""
+    r0: np.ndarray            # (N, 3) A
+    D: np.ndarray             # (r1, r2, r3, 3 nb, 3 nb) complex, eV/(A^2 amu), Hermitian, D(-q) = D(q)*
+    masses: np.ndarray        # (N,) amu
+    n_raised: int = 0         # modes whose fitted frequency was replaced by its lower limit (:func:`fit_phonon_reference`)
+    kind = "phonons"
+
+    def __post_init__(self):
+        self.r0 = np.asarray(self.r0, float)
+        self.masses = np.asarray(self.masses, float)
+        self._sq = np.sqrt(self.masses)[:, None]
+        self._shape = (*self.D.shape[:3], self.D.shape[-1])
+
+    def displacements(self, pos) -> np.ndarray:
+        d = np.asarray(pos, float) - self.r0
+        return d - (self.masses[:, None] * d).sum(0) / self.masses.sum()
+
+    def energy_forces(self, pos) -> tuple[float, np.ndarray]:
+        x = self.displacements(pos) * self._sq
+        xq = np.fft.fftn(x.reshape(self._shape), axes=(0, 1, 2))
+        y = np.fft.ifftn((self.D @ xq[..., None])[..., 0], axes=(0, 1, 2)).real.reshape(-1, 3)
+        return 0.5 * float((x * y).sum()), -y * self._sq
+
+    def frequencies_meV(self) -> np.ndarray:
+        """The 3N - 3 frequencies (hbar w, meV) without the uniform translations, ascending."""
+        ev = np.linalg.eigvalsh(self.D)
+        gamma = np.sort(ev[0, 0, 0])
+        if np.abs(gamma[:3]).max() > 1e-8 * ev.max():
+            raise ValueError("phonon reference: no translational zero modes")
+        rest = np.ones(ev.shape[:3], bool)
+        rest[0, 0, 0] = False
+        lam = np.concatenate([gamma[3:], ev[rest].ravel()])
+        if lam.min() <= 0:
+            raise ValueError("phonon reference: a mode has no positive frequency")
+        return np.sort(1e3 * HBAR_EV_S * np.sqrt(lam * EV_PER_A2_AMU_TO_S2))
+
+    def free_energy(self, T: float) -> float:
+        """Classical free energy (eV, whole cell), 3N - 3 modes: the convention of :func:`einstein_free_energy`."""
+        kT = KB_EV * T
+        return kT * float(np.log(1e-3 * self.frequencies_meV() / kT).sum())
+
+
+def fit_phonon_reference(pos, forces, masses_amu, reps, T: float, shrink: float = 0.1, floor: float = 0.1) -> PhononReference:
+    """Force constants of the MD: per wave vector the Hermitian D(q) that minimises <|g_q + D(q) x_q|^2> over the frames
+    (x = sqrt(m) u, g = f / sqrt(m); normal equations D S + S D = -(C + C^+), S = <x x^+>, C = <g x^+>).
+
+    ``pos`` / ``forces``: (frames, N, 3), unwrapped, centre of mass removed, constant cell, atoms ordered as
+    ``unit.repeat(reps)``.  In the canonical ensemble <g x^+> = -kT, so D -> kT S^-1: positive however anharmonic the
+    potential.  Two safeguards for short runs: *shrink* adds the Einstein crystal of the same run with this relative weight
+    (it decides only directions the run has hardly sampled), and an eigenvalue that is still below *floor* x kT / <|x|^2> of
+    its mode is raised to that (counted in ``n_raised``).  The equilibrium positions are those where the fitted forces
+    vanish, moved from the mean positions by no more than the rms amplitude of each mode.  Raises ``ValueError`` with fewer
+    frames than needed."""
+    pos, forces, m = np.asarray(pos, float), np.asarray(forces, float), np.asarray(masses_amu, float)
+    reps = tuple(int(r) for r in reps)
+    nc = int(np.prod(reps))
+    ns, n = pos.shape[:2]
+    if n % nc:
+        raise ValueError(f"{n} atoms are not {nc} copies of one cell")
+    nb = n // nc
+    if not np.allclose(m, np.tile(m[:nb], nc)):
+        raise ValueError("atoms are not ordered cell by cell")
+    d = 3 * nb
+    if ns < 2 * d:
+        raise ValueError(f"{ns} frames for {d} modes per wave vector: at least {2 * d} are needed")
+    r0 = pos.mean(0)
+    sq = np.sqrt(m)[None, :, None]
+
+    def to_q(a):                                               # -> (nq, frames, 3 nb)
+        return np.moveaxis(np.fft.fftn(a.reshape(ns, *reps, d), axes=(1, 2, 3)).reshape(ns, nc, d), 0, 1)
+
+    u = pos - r0
+    g0 = forces.mean(0)
+    x = to_q(u * sq)
+    g = to_q((forces - g0) / sq)
+    S = np.swapaxes(x, 1, 2) @ x.conj() / (ns * nc)
+    C = np.swapaxes(g, 1, 2) @ x.conj() / (ns * nc)
+    del x, g
+    kT = KB_EV * T
+    if shrink:
+        msd = (u ** 2).sum(-1).mean(0).reshape(nc, nb).mean(0)                # per atom of the cell
+        s0 = shrink * np.repeat(m[:nb] * msd / 3.0, 3)                         # = shrink * kT / (Einstein eigenvalue)
+        S = S + np.diag(s0)
+        C = C - np.eye(d) * shrink * kT
+    s, V = np.linalg.eigh(S)
+    Vh = np.conj(np.swapaxes(V, 1, 2))
+    rhs = -(Vh @ (C + np.conj(np.swapaxes(C, 1, 2))) @ V)
+    den = s[:, :, None] + s[:, None, :]
+    ok = den > 1e-10 * s.max()
+    D = V @ np.where(ok, rhs / np.where(ok, den, 1.0), 0.0) @ Vh
+
+    e = np.zeros((d, 3))                                       # uniform translations at q = 0
+    for a in range(3):
+        e[a::3, a] = np.sqrt(m[:nb])
+    e /= np.linalg.norm(e, axis=0)
+    P = np.eye(d) - e @ e.T
+    D[0] = P @ D[0] @ P
+
+    lam, W = np.linalg.eigh(0.5 * (D + np.conj(np.swapaxes(D, 1, 2))))
+    var = np.einsum("qia,qij,qja->qa", W.conj(), S, W, optimize=True).real
+    low = np.where(var > 1e-10 * var.max(), floor * kT / np.maximum(var, 1e-300), 0.0)
+    acoustic = np.zeros_like(lam, bool)
+    acoustic[0] = np.einsum("ia,ib->a", np.abs(e.T @ W[0]) ** 2, np.ones((3, 1))) > 0.5
+    raised = (lam < low) & ~acoustic
+    lam = np.where(acoustic, 0.0, np.where(raised, low, lam))
+    D = ((W * lam[:, None, :]) @ np.conj(np.swapaxes(W, 1, 2))).reshape(*reps, d, d)
+    minus = np.roll(np.flip(D, axis=(0, 1, 2)), 1, axis=(0, 1, 2)).conj()      # D(-q)* = D(q): real force constants
+    ref = PhononReference(r0, 0.5 * (D + minus), m, n_raised=int(raised.sum()))
+
+    lam, W = np.linalg.eigh(ref.D.reshape(nc, d, d))
+    a = np.einsum("qia,qi->qa", W.conj(), to_q(np.broadcast_to(g0[None] / sq, (ns, n, 3)))[:, 0] / nc ** 0.5)      # mean force per mode
+    shift = np.where(lam > 1e-9 * lam.max(), a / np.where(lam > 1e-9 * lam.max(), lam, 1.0), 0.0)
+    amp = np.sqrt(kT / np.where(lam > 1e-9 * lam.max(), lam, np.inf))
+    shift = shift * np.minimum(1.0, amp / np.maximum(np.abs(shift), 1e-300))
+    dx = np.fft.ifftn((W @ shift[..., None])[..., 0].reshape(*reps, d) * nc ** 0.5, axes=(0, 1, 2)).real.reshape(n, 3) / sq[0]
+    ref.r0 = r0 + dx - (m[:, None] * dx).sum(0) / m.sum()
+    return ref
+
+
+def fit_einstein_reference(pos, masses_amu, symbols, T: float) -> EinsteinReference:
+    """One spring constant per species from the mean-square displacement of the frames, k = 3 kT / <|u|^2>."""
+    pos, sym = np.asarray(pos, float), np.asarray(symbols)
+    r0 = pos.mean(0)
+    msd = ((pos - r0) ** 2).sum(-1).mean(0)
+    k = np.empty(len(sym))
+    for s in set(sym.tolist()):
+        k[sym == s] = 3.0 * KB_EV * T / msd[sym == s].mean()
+    return EinsteinReference(r0, k, masses_amu)
+
+
+REFERENCES = ("auto", "phonons", "einstein")
+
+
+def choose_reference(pos, forces, epot, masses_amu, symbols, reps, T: float, kind: str = "auto"):
+    """``(reference, info)`` of the anchor from the frames of its NVT run.
+
+    ``auto``: both references are built from the first half of the frames and tried on the second half; the one with the
+    smaller standard deviation of U - U_E (what makes the switching dissipate) is taken and rebuilt from all frames.
+    ``phonons`` skips the comparison.  The Einstein crystal is used whenever the phonons cannot be built."""
+    if kind not in REFERENCES:
+        raise ValueError(f"ti.reference = {kind!r}: choose from {REFERENCES}")
+    pos, forces, epot = np.asarray(pos, float), np.asarray(forces, float), np.asarray(epot, float)
+    h, kT = len(pos) // 2, KB_EV * T
+
+    def spread(ref):
+        return float(np.std([u - ref.energy_forces(p)[0] for u, p in zip(epot[h:], pos[h:])]) / kT)
+
+    einstein = fit_einstein_reference(pos, masses_amu, symbols, T)
+    info = {"requested": kind, "sd_einstein_kT": spread(fit_einstein_reference(pos[:h], masses_amu, symbols, T)),
+            "sd_phonons_kT": None, "n_modes_raised": 0, "note": ""}
+    ref = einstein
+    if kind != "einstein":
+        try:
+            info["sd_phonons_kT"] = spread(fit_phonon_reference(pos[:h], forces[:h], masses_amu, reps, T))
+            phonons = fit_phonon_reference(pos, forces, masses_amu, reps, T)
+            phonons.frequencies_meV()                          # positive, with three translations - or no reference
+            info["n_modes_raised"] = phonons.n_raised
+            if kind == "phonons" or info["sd_phonons_kT"] < info["sd_einstein_kT"]:
+                ref = phonons
+            else:
+                info["note"] = "the phonons were not closer to the potential than the Einstein crystal"
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            info["note"] = f"no phonon reference: {exc}"
+    info["used"] = ref.kind
+    return ref, info
 
 
 def frenkel_ladd_estimate(w_forward, w_backward) -> dict:
@@ -272,7 +453,8 @@ def ti_gibbs(phase, T) -> dict:
         raise MissingData(f"{phase.tag}: Frenkel-Ladd anchor invalid: " + "; ".join(fl.get("invalid_reasons", [])))
     Tn, Hn, notes = enthalpy_points(phase)
     Tg, Hg = smooth_enthalpy(Tn, Hn)
-    G_ref = float(fl["G_ref_eV_per_atom"]) + float(fl["F_einstein_eV_per_atom"]) / (int(fl["n_atoms"]) - 1)     # 3N - 3 -> 3N modes
+    F_E = float(fl["F_reference_eV_per_atom"] if "F_reference_eV_per_atom" in fl else fl["F_einstein_eV_per_atom"])   # (older anchors)
+    G_ref = float(fl["G_ref_eV_per_atom"]) + F_E / (int(fl["n_atoms"]) - 1)                                # 3N - 3 -> 3N modes
     try:
         G = gibbs_helmholtz(float(fl["T_ref_K"]), G_ref, Tg, Hg, T)
     except ValueError as exc:

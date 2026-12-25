@@ -62,7 +62,8 @@ KINDS: dict[str, dict] = {
              "needs fc4 (not implemented)"),
     "thermodynamic_integration": dict(
         file="ti/frenkel_ladd.json", family="thermodynamic integration",
-        force_constants="none: Einstein-crystal reference (one spring per species) for the Frenkel-Ladd anchor",
+        force_constants="only for the reference of the Frenkel-Ladd anchor (the result does not depend on them): fitted to the "
+                        "forces of the anchor's NVT run, or an Einstein crystal (one spring per species)",
         anharmonicity="exact for the potential (classical nuclei); no phonon picture",
         cell="NPT mean cell at ti.T_ref (anchor); the NPT MD cells along the temperature ladder",
         frequencies="none", statistics="classical (TI_quantum adds the harmonic F_Q - F_cl)", thermal_expansion=True,

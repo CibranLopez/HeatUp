@@ -259,6 +259,10 @@ class TiCfg(Frozen):
     change G by < ~1 meV/atom)."""
     #: anchor temperature (K): the structure must hold and no atom may hop (checked); metastable phases are fine
     T_ref: float = 300.0
+    #: harmonic reference of the switching, built from the anchor's own NVT run: "phonons" (force constants fitted to its
+    #: forces) | "einstein" (one spring per species) | "auto" (the closer of the two on frames not used to build them).  The
+    #: converged free energy is the same; the closer reference needs fewer ``switch_steps``
+    reference: str = "auto"
     #: None -> ``md.timestep_fs``
     timestep_fs: float | None = None
     #: Langevin time constant of the atoms (fs); the cell's is 20x this (LangevinBAOAB default)

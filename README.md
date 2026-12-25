@@ -138,8 +138,8 @@ leaves out the anchor temperature for them; `run.in_process = ["relax"]` loads t
 Exact classical G(T) of the potential, no phonon picture (imaginary harmonic branches, strong anharmonicity and mobile
 ions are fine). Two pieces, both automatic:
 
-1. step `frenkel_ladd` (`ti/frenkel_ladd.json`): NPT at `ti.T_ref` -> mean cell; NVT -> mean positions and one spring per
-   species; switch the potential into an Einstein crystal and back (Langevin BAOAB) -> G(T_ref).
+1. step `frenkel_ladd` (`ti/frenkel_ladd.json`): NPT at `ti.T_ref` -> mean cell; NVT -> mean positions and a harmonic
+   reference; switch the potential into the reference and back (Langevin BAOAB) -> G(T_ref).
 2. the NPT `md` runs (the same runs as diffusion and VDOS) give H(T); Gibbs-Helmholtz integration from T_ref gives G(T).
 
 ```python
@@ -148,6 +148,12 @@ cfg.terms.vibrational = "TI"                  # or "TI_quantum" (+ harmonic zero
 cfg.ti.T_ref = 300.0                          # structure must hold, no hopping (checked; metastable is fine)
 cfg.plan.md_temperatures = ladder(T_max=1500, dT=100)     # targets AND competitors; must cover cfg.hull.temperatures
 ```
+
+`ti.reference` chooses the harmonic reference, built from the anchor's own NVT run at no extra cost: `"phonons"` (force
+constants fitted to the forces of the run, positive also where the 0 K phonons are imaginary), `"einstein"` (one spring per
+species) or `"auto"` (default: both are tried on frames they were not built from, and the closer one is used; the Einstein
+crystal is the fallback). The converged G is the same; the closer reference needs shorter switching. The choice and the
+comparison are in `frenkel_ladd.json` under `reference`. Neither reference works where atoms hop.
 
 Checks reported as flags: atoms leaving their sites at T_ref (anchor invalid -> the phase leaves the hull with the
 reason), symmetry of the averaged structure, forward/backward dissipation, steep H(T) (possible first-order transition

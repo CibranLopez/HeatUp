@@ -6,7 +6,7 @@ vibrational models ``TI`` / ``TI_quantum``; method and conventions in :mod:`heat
 Layout::
 
     ti/POSCAR                 supercell (sizing: ti.supercell / ti.min_cell_A / ti.max_atoms, same rule as md)
-    ti/frenkel_ladd.json      G(T_ref), H(T_ref), V, springs, work, dissipation, checks (``valid`` + reasons, flags)
+    ti/frenkel_ladd.json      G(T_ref), H(T_ref), V, reference, work, dissipation, checks (``valid`` + reasons, flags)
     ti/switching.npz          lambda and U_E - U along every switch (every ``ti.record_stride`` steps)
     ti/ti.log                 progress
     ti/step_frenkel_ladd.json
@@ -16,11 +16,12 @@ stochastic so the near-harmonic end is ergodic):
 
 1. NPT at T_ref and ``md.pressure_GPa`` (``ti.npt_steps``; variable cell, shape kept if ``ti.hydrostatic``) -> mean cell,
    <E_pot>, <V>  (H(T_ref) node).
-2. NVT at the mean cell (``ti.equil_steps``) -> mean positions r0, spring constant per species k = 3 kT / <|u|^2>.
+2. NVT at the mean cell (``ti.equil_steps``) -> mean positions r0 and the harmonic reference U_E (``ti.reference``): the
+   phonons of this run (force constants fitted to its forces) or an Einstein crystal (k = 3 kT / <|u|^2> per species).
    Checks: no atom may move away from its site (``ti.max_drift_A``; else the anchor is INVALID: diffusion or a
    transformation at T_ref -> choose a lower ``ti.T_ref`` or anchor a neighbouring phase), space group of the
    time-averaged structure vs the relaxed one (flag).
-3. ``ti.n_repeats`` x [equilibrate on U, switch U -> U_E, equilibrate on U_E (springs only: no potential calls),
+3. ``ti.n_repeats`` x [equilibrate on U, switch U -> U_E, equilibrate on U_E (no potential calls),
    switch U_E -> U] with lambda(t) of ``analyze.ti.switching_lambda`` over ``ti.switch_steps`` each.
 """
 from __future__ import annotations
@@ -53,7 +54,7 @@ class SwitchCalculator(Calculator):
     cache makes a change of lambda at fixed positions free.  ``u_potential`` / ``u_springs``: last energies (eV)."""
     implemented_properties = ["energy", "free_energy", "forces"]
 
-    def __init__(self, potential, ref: ati.EinsteinReference):
+    def __init__(self, potential, ref: "ati.EinsteinReference | ati.PhononReference"):
         super().__init__()
         self.potential, self.ref = potential, ref
         self.lam = 0.0
@@ -134,17 +135,19 @@ def _npt(atoms, T, P_eV, rng, say) -> dict:
             "V_drift_rel": float((vol[-q:].mean() - vol[:q].mean()) / vol.mean()), "cell": mean_cell}
 
 
-def _reference(atoms, T, rng, say) -> dict:
+def _reference(atoms, T, rng, say, reps=(1, 1, 1)) -> dict:
     c = cfg.ti
     n = c.equil_steps
     dyn = _dyn(atoms, T, rng)
     m = atoms.get_masses()
-    samples = []
+    samples, forces, epot = [], [], []
     for i in range(n):
         dyn.step()
         if i >= n // 2 and i % max(1, c.sample_stride) == 0:
             p = atoms.positions
             samples.append(p - (m[:, None] * p).sum(0) / m.sum())
+            forces.append(atoms.get_forces())                  # of the step just made (cached: no extra potential call)
+            epot.append(atoms.get_potential_energy())
     S = np.array(samples)                                      # (ns, N, 3), centre of mass removed, unwrapped
     r0 = S.mean(0)
     msd_atom = ((S - r0) ** 2).sum(-1).mean(0)                 # A^2
@@ -153,10 +156,15 @@ def _reference(atoms, T, rng, say) -> dict:
     sym = np.array(atoms.get_chemical_symbols())
     msd_sp = {s: float(msd_atom[sym == s].mean()) for s in sorted(set(sym))}
     k_sp = {s: 3.0 * KB_EV * T / v for s, v in msd_sp.items()}
-    k = np.array([k_sp[s] for s in sym])
+    ref, info = ati.choose_reference(S, forces, epot, m, sym, reps, T, c.reference)
+    com = (m[:, None] * atoms.positions).sum(0) / m.sum()
+    ref.r0 = ref.r0 + com
+    say(f"  reference: {info['used']}; sd(U - U_E) on unseen frames, kT: Einstein {info['sd_einstein_kT']:.1f}, phonons "
+        + ("-" if info["sd_phonons_kT"] is None else f"{info['sd_phonons_kT']:.1f}")
+        + (f" ({info['note']})" if info["note"] else ""))
     say(f"  reference: msd {', '.join(f'{s} {v:.4f}' for s, v in msd_sp.items())} A2; "
         f"max site drift {drift.max():.3f} A")
-    return {"r0": r0 + (m[:, None] * atoms.positions).sum(0) / m.sum(), "k": k, "msd_A2": msd_sp,
+    return {"ref": ref, "info": info, "r0": r0 + com, "msd_A2": msd_sp,
             "k_eV_A2": k_sp, "max_drift_A": float(drift.max())}
 
 
@@ -221,8 +229,8 @@ def run_frenkel_ladd(phase_dir, device: str = "cpu", force: bool = False) -> Non
         MaxwellBoltzmannDistribution(atoms, temperature_K=T, rng=rng)
         Stationary(atoms)
         npt = _npt(atoms, T, P_GPa * GPA_TO_EV_A3, rng, say)
-        ref_d = _reference(atoms, T, rng, say)
-        ref = ati.EinsteinReference(ref_d["r0"], ref_d["k"], atoms.get_masses())
+        ref_d = _reference(atoms, T, rng, say, reps)
+        ref = ref_d["ref"]
         cycles = [_cycle(atoms, potential, ref, T, rng, say, i) for i in range(max(1, c.n_repeats))]
     finally:
         atoms.calc = None
@@ -230,7 +238,7 @@ def run_frenkel_ladd(phase_dir, device: str = "cpu", force: bool = False) -> Non
         say.close()
 
     est = ati.frenkel_ladd_estimate([x["W_forward_eV"] for x in cycles], [x["W_backward_eV"] for x in cycles])
-    F_E = ati.einstein_free_energy(atoms.get_masses(), ref.k, T)
+    F_E = ref.free_energy(T)
     V = float(np.abs(np.linalg.det(npt["cell"])))
     P = P_GPa * GPA_TO_EV_A3
     F = F_E - est["dF_eV"]
@@ -244,7 +252,7 @@ def run_frenkel_ladd(phase_dir, device: str = "cpu", force: bool = False) -> Non
     try:
         sg_relaxed = spacegroup(read_structure(phase.contcar), 1e-3)
         avg = atoms.copy()
-        avg.positions = ref.r0
+        avg.positions = ref_d["r0"]
         avg.wrap()
         sg_avg = spacegroup(avg, c.symprec_avg)
         if sg_avg[0] != sg_relaxed[0]:
@@ -258,6 +266,8 @@ def run_frenkel_ladd(phase_dir, device: str = "cpu", force: bool = False) -> Non
         flags.append(f"TI anchor: dissipation {diss:.2f} meV/atom > {c.max_dissipation_meV:g}: increase ti.switch_steps")
     if est["dF_std_eV"] is not None and 1e3 * est["dF_std_eV"] / n > c.max_dissipation_meV:
         flags.append(f"TI anchor: spread between repeats {1e3 * est['dF_std_eV'] / n:.2f} meV/atom")
+    if c.reference == "phonons" and ref.kind != "phonons":
+        flags.append(f"TI anchor: Einstein crystal used instead of the phonons ({ref_d['info']['note']})")
     if abs(npt["V_drift_rel"]) > 0.01:
         flags.append(f"TI anchor: volume drifts by {100 * npt['V_drift_rel']:.1f}% during NPT: increase ti.npt_steps")
     if abs(P_GPa - cfg.relax.pressure_GPa) > 1e-9:
@@ -269,7 +279,7 @@ def run_frenkel_ladd(phase_dir, device: str = "cpu", force: bool = False) -> Non
         "valid": not invalid, "invalid_reasons": invalid, "flags": flags,
         "T_ref_K": T, "pressure_GPa": P_GPa, "n_atoms": n, "supercell": reps,
         "G_ref_eV_per_atom": G, "F_ref_eV_per_atom": F / n, "H_ref_eV_per_atom": H_ref,
-        "F_einstein_eV_per_atom": F_E / n, "dF_eV_per_atom": est["dF_eV"] / n,
+        "reference": ref_d["info"], "F_reference_eV_per_atom": F_E / n, "dF_eV_per_atom": est["dF_eV"] / n,
         "dF_std_eV_per_atom": None if est["dF_std_eV"] is None else est["dF_std_eV"] / n,
         "dissipation_meV_per_atom": diss, "n_repeats": est["n_repeats"],
         "work": [{"forward_eV": x["W_forward_eV"], "backward_eV": x["W_backward_eV"]} for x in cycles],
