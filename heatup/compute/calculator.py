@@ -42,19 +42,28 @@ def resolve_device(device: str | None = None) -> str:
     return "cpu"
 
 
-def calculator_label(material: str | None = None, backend: str | None = None) -> str:
+def calculator_label(material: str | None = None, backend: str | None = None, dtype: str | None = None) -> str:
     backend = backend or cfg.calc.backend
     if backend == "mace-mp":
-        return f"mace-mp:{cfg.calc.model_for(material)}:{cfg.calc.dtype}"
+        return f"mace-mp:{cfg.calc.model_for(material)}:{dtype or cfg.calc.dtype}"
     return backend
 
 
+_LOADED: dict = {}
+
+
 def build_calculator(device: str | None = None, material: str | None = None,
-                     backend: str | None = None) -> Any:
+                     backend: str | None = None, dtype: str | None = None) -> Any:
+    """*dtype*: precision of the potential (default ``cfg.calc.dtype``); only MACE uses it."""
     backend = backend or cfg.calc.backend
     device = resolve_device(device)
     if backend == "mace-mp":
-        return _build_mace_mp(device, cfg.calc.model_for(material))
+        key = (device, cfg.calc.model_for(material), dtype or cfg.calc.dtype, cfg.calc.dispersion, cfg.calc.cueq)
+        if not cfg.run.in_process:
+            return _build_mace_mp(device, key[1], dtype)
+        if key not in _LOADED:                             # many steps in one process: load each potential once
+            _LOADED[key] = _build_mace_mp(device, key[1], dtype)
+        return _LOADED[key]
     if backend == "chgnet":
         return _build_chgnet(device)
     if backend == "m3gnet":
@@ -87,7 +96,21 @@ def release_calculator(calc: Any | None) -> None:
 # MACE (+ compatibility patches for legacy TorchScript models)
 # ---------------------------------------------------------------------------
 
-def _build_mace_mp(device: str, model: str) -> Any:
+def _use_cueq(device: str) -> bool:
+    """``calc.cueq``; None: yes on a GPU where the compiled kernels load (without them the conversion is slower than plain MACE)."""
+    if cfg.calc.cueq is not None:
+        return bool(cfg.calc.cueq)
+    if not device.startswith("cuda"):
+        return False
+    try:
+        import cuequivariance_ops_torch  # noqa: F401
+        import cuequivariance_torch  # noqa: F401
+    except Exception:  # noqa: BLE001 -- not installed, or built for another CUDA
+        return False
+    return True
+
+
+def _build_mace_mp(device: str, model: str, dtype: str | None = None) -> Any:
     try:
         from mace.calculators import mace_mp
     except ImportError as exc:
@@ -102,8 +125,9 @@ def _build_mace_mp(device: str, model: str) -> Any:
         except Exception:  # noqa: BLE001
             pass
 
+    kw = {"enable_cueq": True} if _use_cueq(device) else {}
     calc = mace_mp(model=model, device=device, dispersion=cfg.calc.dispersion,
-                   default_dtype=cfg.calc.dtype)
+                   default_dtype=dtype or cfg.calc.dtype, **kw)
     return _wrap_mace_models(calc)
 
 

@@ -64,7 +64,9 @@ import dataclasses as dc
 import logging
 import os
 import threading
+import sys
 import traceback
+import types
 from typing import Any, Literal
 
 from heatup.core import ledger
@@ -89,6 +91,9 @@ class ScreenOptions:
     """Everything a caller may want to vary; ``None`` = keep the HeatUp default."""
     operating_T: float | None = None                 # K, temperature of the hull judgement
     md_temperatures: list[float] | None = None       # K, MD runs evaluated by the structural-transition and vibrational checks, reported in per_T (default [operating_T])
+    #: MD temperatures of the competing phases (None: those of the target).  They need a run only where a verdict is wanted, not at
+    #: the colder temperature that anchors the free energy of a target with mobile ions.
+    competitor_md_temperatures: list | None = None
     pre_md_phonons: bool = False                     # pre_md: also compute harmonic phonons (target + competitors) for the vibrational check / the hull(T)
     relax: bool = True                               # False: the structure is already relaxed - use it as given (single point)
     mobile_species: list[str] | None = None          # e.g. ["Li"]: allowed to diffuse (structural transition and vibrational)
@@ -267,9 +272,11 @@ def _per_T_gates(rep: dict, temps) -> dict:
                 continue
             e = float(np.interp(t, Ts, E))
             s = STATUS_OK if e <= g.hull_ok_eV else STATUS_WARN if e <= g.hull_fail_eV else STATUS_FAIL
-            if (s == STATUS_OK and downgraded) or th.get("undecided"):
+            why = (th.get("undecided_per_T") or {}).get(t, th.get("undecided"))         # each temperature on its own evidence
+            if (s == STATUS_OK and downgraded) or why:
                 s = STATUS_WARN
-            out[t]["thermodynamic"] = GateResult("thermodynamic", s, f"{1e3 * e:.1f} meV/atom above the hull at {t} K", e)
+            out[t]["thermodynamic"] = GateResult("thermodynamic", s, f"{1e3 * e:.1f} meV/atom above the hull at {t} K"
+                                                 + (f" - NOT decisive ({'; '.join(why)})" if why else ""), e)
     return out
 
 
@@ -297,8 +304,9 @@ def _plan_and_run(phase: PhaseDir, stage: str, o: ScreenOptions, T_op: float) ->
                   gates=asked)
     if "thermodynamic" in enabled:
         with override(**{"plan.gates": asked}):
-            prepare_competitors([phase], steps=csteps)
-    rows = run_plan([phase], device=o.device, include_competing="thermodynamic" in enabled)
+            prepare_competitors([phase], steps=csteps, md_temperatures=o.competitor_md_temperatures)
+    # only what THIS stage needs: a competing phase may still have the MD of another target's plan pending, which a 0 K hull does not use
+    rows = run_plan([phase], device=o.device, steps=sorted(set(tsteps) | set(csteps)), include_competing="thermodynamic" in enabled)
     return [f"{r['step']} failed: {r['detail']}".strip(": ") for r in rows
             if r["phase"] == phase.tag and r["action"] == "failed"]
 
@@ -517,3 +525,13 @@ def generate_and_screen(composition: dict, n: int | None = None, method: str | N
     from heatup.prepare.generation import generate
     phases = generate(composition, n=n, method=method)
     return screen_many([p.phase_dir for p in phases], out_dir=out_dir, **kw)
+
+
+# ``heatup.screen`` is this module AND the function above: whichever import runs first decides what the name means.  A callable module
+# makes ``heatup.screen(...)`` right in either case.
+class _CallableModule(types.ModuleType):
+    def __call__(self, *args, **kwargs):
+        return screen(*args, **kwargs)
+
+
+sys.modules[__name__].__class__ = _CallableModule

@@ -108,6 +108,9 @@ class CalcCfg(Frozen):
     #: material folder name -> model path (fine-tuned potentials)
     model_overrides: dict = dc.field(default_factory=dict)
     dispersion: bool = False
+    #: NVIDIA cuEquivariance kernels for MACE on a GPU: same numbers (energies to 0.001 meV/atom, forces to 0.01 meV/A), about half the time
+    #: per step and a third of the memory.  None = use them if installed (pip install cuequivariance-torch cuequivariance-ops-torch-cu13)
+    cueq: bool | None = None
     dtype: str = "float64"
     #: "auto" -> cuda if usable else cpu ("cpu" / "cuda" to force)
     device: str = "auto"
@@ -229,6 +232,9 @@ class MDCfg(Frozen):
     ttime_fs: float = 50.0
     ptime_fs: float = 100.0
     pressure_GPa: float = 0.0
+    #: precision of the potential DURING THE MD: ``None`` = ``calc.dtype``; ``"float32"`` is ~5x faster on a GPU (MACE-MPA-0, RTX 4090:
+    #: 21 instead of 121 ms/step for 192 atoms).  Relaxations and phonons keep ``calc.dtype``: they need float64.
+    dtype: str | None = None
     #: Bulk modulus used to build the barostat mass ``pfactor = ptime^2 B``.
     #: Overridden by the elastic result when available.
     default_bulk_modulus_GPa: float = 100.0
@@ -297,6 +303,10 @@ class RunCfg(Frozen):
     #: every phase of the database (targets and competing phases).  Downstream steps follow automatically: they are invalidated
     #: when the input they consume changes (manifest hashes).
     force: list = dc.field(default_factory=list)
+    #: Steps run inside this process instead of one child process each, with the potential loaded once: e.g. ``["relax"]`` when a hull
+    #: needs hundreds of small relaxations (a child spends most of its time importing torch and loading the model).  Not for
+    #: ``md``: only the end of a process returns ALL its GPU memory.
+    in_process: list = dc.field(default_factory=list)
 
     def is_forced(self, step: str) -> bool:
         from heatup.core.ledger import STEPS          # lazy: ledger imports this module
@@ -328,6 +338,9 @@ class AnalysisCfg(Frozen):
     #: A species counts as mobile (diffusing) when its final mean-square displacement exceeds this (A^2).  Vibrations in
     #: a solid give 0.1-0.5 A^2, a hop is (2-3 A)^2: a model-free criterion, independent of any assumed ionic charge.
     msd_mobile_A2: float = 4.0
+    #: SSE-AL: a run that is undecided at its end (an ion at 50-100 % of ``msd_mobile_A2`` with nothing mobile yet, or an energy that still
+    #: drifts by more than 3 meV/atom) is continued up to this many times ``md.n_steps``.  1 = never.
+    extend_undecided: int = 3
     #: length of the first/last averaging window of the structural-transition check (ps)
     block_ps: float = 2.0
     #: longest VACF lag used for the VDOS (ps)
@@ -369,6 +382,11 @@ class GateCfg(Frozen):
     #: spectrum near w = 0 counts as flowing; largest accepted violation of Gibbs-Helmholtz between MD temperatures (eV/atom)
     hts_soft_frac: float = 0.02
     hts_consistency_eV: float = 0.005
+    #: mobile ions: G is carried up from a colder run by integrating H(T); largest accepted error estimate, integration + anchor (eV/atom)
+    hts_anchor_eV: float = 0.025
+    #: a phase on the hull stays "ok" although the free energy of a decomposition product is doubtful (it transformed, its
+    #: temperature series is coarse; it must have a run at that temperature) if an error of this size on it, eV/atom, would not lift the phase off the hull
+    hts_doubt_eV: float = 0.1
 
 
 @dc.dataclass
@@ -472,6 +490,10 @@ class PlanCfg(Frozen):
     #: Opt-in cost saver: competitors whose 0 K enthalpy lies more than this (eV/atom) above the 0 K hull get no
     #: harmonic / MD steps and are left out of the hull.  None (default) -> every competitor is computed.
     prune_window_eV: float | None = None
+    #: With a window: also skip the competitors that could not take part in the decomposition of the target even if their free energy
+    #: dropped by the whole window relative to the others (typically the elements and remote corners of the diagram).  The hull
+    #: distance of the target does not depend on them; elements stay in the diagram with their 0 K enthalpy.
+    prune_irrelevant: bool = False
 
 
 @dc.dataclass
@@ -483,6 +505,8 @@ class PhasesCfg(Frozen):
     #: NAME of the environment variable that holds the Materials Project API key.  The key itself is never part of the
     #: configuration: it would be copied into every snapshot, report and child-process environment.
     mp_api_key_env: str = "MP_API_KEY"
+    #: without a key (or without the package ``mp-api``) ask Materials Project's public OPTIMADE endpoint: same phases, no key
+    mp_optimade: bool = True
     #: query window on MP's own hull (eV/atom); None = no window
     mp_ehull_max_eV: float | None = 0.15
     #: None = all phases of every sub-system

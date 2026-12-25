@@ -19,7 +19,7 @@ from v0.2, what was verified and what was not.
 
 ```bash
 pip install -e .[mace,mp,generate,test]      # mace-torch, mp-api, pyxtal, pytest
-export MP_API_KEY=...                         # only for Materials Project downloads
+export MP_API_KEY=...                         # optional: without it, competing phases come from Materials Project's public OPTIMADE endpoint
 export MACE_MODEL_PATH=/path/to/model.model   # optional; default "medium-mpa-0" (mace_mp name)
 ```
 
@@ -90,7 +90,13 @@ cfg.terms.vibrational = "H-TS"
 
 The entropy of hopping ions is not in their phonons: G comes out too low. `heatup.analyze.hts.unreliable` detects it (a species
 diffuses or has spectral weight near zero; the structure transformed; G(T) violates Gibbs-Helmholtz when there are several MD
-temperatures) and the hull is then reported as *not decisive* (`warn`), never as stable or unstable. Use `TI` for those phases.
+temperatures) and the hull is then reported as *not decisive* (`warn`), never as stable or unstable.
+
+**Fast-ion conductors: one colder run makes H-TS usable.** H is right even where ions hop; only S is not. With a second MD run at a
+temperature where nothing hops, G is taken there and carried up with the measured H(T) (Gibbs-Helmholtz). For ions in a periodic
+potential, where the exact answer is known, the error at 800 K falls from -243 / -147 / -45 meV per ion (barriers 0.10 / 0.15 / 0.25 eV)
+to +2.8 / +1.9 / -2.5 with a run every 100 K. The estimated error (integration, plus the anchor's own error times T / T_anchor) is
+reported; above `gates.hts_anchor_eV` the hull stays not decisive. Use `TI` where that is not enough, or where every species diffuses.
 
 ## Validation against measured free energies (`04_validation.ipynb`)
 
@@ -121,6 +127,11 @@ Only the last level accepts. Phases where H-TS is not valid go on to TI; what ca
 Competitors beyond `competitor_window_eV` of the 0 K hull get no MD. Elements without a usable finite-temperature free energy (O2, S,
 I2: molten or gaseous) enter with their 0 K enthalpy, and a target that decomposes into one is `inconclusive`. The limits are
 not calibrated yet. Code: `heatup/analyze/hts.py`, `heatup/cascade.py`.
+
+Cost of a hull, without changing its answer: `plan.prune_irrelevant` (with `plan.prune_window_eV`) skips the competitors that cannot take
+part in the decomposition of the target even if their free energy fell by the whole window; `ScreenOptions.competitor_md_temperatures`
+leaves out the anchor temperature for them; `run.in_process = ["relax"]` loads the potential once for hundreds of small relaxations;
+`md.dtype = "float32"` runs MACE MD several times faster (energies keep `calc.dtype`).
 
 ## Free energy by thermodynamic integration (`TI`, `TI_quantum`)
 

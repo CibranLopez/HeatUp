@@ -172,17 +172,84 @@ def scan_root(root: str, elements: frozenset, source: str) -> list[Phase]:
 # Materials Project
 # ---------------------------------------------------------------------------
 
-def _mp_query(elements: frozenset) -> list:
-    """Return MP summary docs of all chemical subsystems within the hull window."""
-    key = os.environ.get(cfg.phases.mp_api_key_env, "").strip()
-    if not key:
-        log.warning("[mp-api] no API key in the environment variable %s (cfg.phases.mp_api_key_env) - skipping", cfg.phases.mp_api_key_env)
+#: public OPTIMADE endpoint of the Materials Project: same structures and hull distances, no API key
+OPTIMADE_URL = "https://optimade.materialsproject.org/v1/structures"
+
+
+def _optimade_get(url: str) -> dict:
+    import json
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "heatup"}), timeout=60) as r:
+        return json.load(r)
+
+
+def _optimade_doc(entry: dict):
+    """An OPTIMADE entry in the shape of an MP summary document (what :func:`write_mp_doc` reads), or ``None`` if it has no
+    hull energy, is disordered, or carries no coordinates."""
+    from types import SimpleNamespace as NS
+
+    from pymatgen.core import Lattice, Structure
+    from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+    a = entry["attributes"]
+    stab = a.get("_mp_stability") or {}
+    ehull = (stab.get("gga_gga+u") or stab.get("gga_gga+u_r2scan") or {}).get("energy_above_hull")
+    kinds = {sp["name"]: sp["chemical_symbols"] for sp in a.get("species") or []}
+    if ehull is None or not a.get("cartesian_site_positions") or any(len(v) != 1 for v in kinds.values()):
+        return None
+    s = Structure(Lattice(a["lattice_vectors"]), [kinds[n][0] for n in a["species_at_sites"]], a["cartesian_site_positions"],
+                  coords_are_cartesian=True)
+    try:
+        sg = SpacegroupAnalyzer(s, symprec=0.1).get_space_group_symbol()
+    except Exception:  # noqa: BLE001
+        sg = "P1"
+    return NS(material_id=entry["id"], structure=s, energy_above_hull=float(ehull), formula_pretty=s.composition.reduced_formula,
+              symmetry=NS(symbol=sg), nsites=len(s))
+
+
+def _optimade_query(elements: frozenset) -> list:
+    """The documents of :func:`_mp_query` from the public OPTIMADE endpoint (one paged query covers every subsystem)."""
+    import urllib.parse
+    from collections import defaultdict
+    q = {"filter": "elements HAS ONLY " + ",".join(f'"{e}"' for e in sorted(elements)), "page_limit": 100,
+         "response_fields": "_mp_stability,lattice_vectors,cartesian_site_positions,species,species_at_sites"}
+    groups: dict = defaultdict(list)
+    offset, total = 0, None
+    try:
+        while total is None or offset < total:
+            page = _optimade_get(OPTIMADE_URL + "?" + urllib.parse.urlencode({**q, "page_offset": offset}))
+            total = int(page["meta"]["data_returned"])
+            if not page["data"]:
+                break
+            offset += len(page["data"])
+            for entry in page["data"]:
+                d = _optimade_doc(entry)
+                if d and (cfg.phases.mp_ehull_max_eV is None or d.energy_above_hull <= cfg.phases.mp_ehull_max_eV):
+                    groups[tuple(sorted(e.symbol for e in d.structure.composition.elements))].append(d)
+    except (OSError, ValueError, KeyError) as exc:               # an incomplete list would give a wrong hull: all or nothing
+        log.warning("[optimade] query failed (%s) - no Materials Project phases", exc)
         return []
+    docs = []
+    for sys_ in subsystems(elements):
+        res = sorted(groups.get(sys_, []), key=lambda d: d.energy_above_hull)[: cfg.phases.mp_max_per_chemsys]
+        log.info("[optimade] %-12s %3d phase(s)", "-".join(sys_), len(res))
+        docs += res
+    return docs
+
+
+def _mp_query(elements: frozenset) -> list:
+    """Return MP summary docs of all chemical subsystems within the hull window (through OPTIMADE without key or ``mp-api``)."""
+    key = os.environ.get(cfg.phases.mp_api_key_env, "").strip()
     try:
         from mp_api.client import MPRester
     except ImportError:
-        log.warning("[mp-api] package 'mp-api' not installed - skipping")
-        return []
+        MPRester = None
+    if not key or MPRester is None:
+        why = f"no API key in {cfg.phases.mp_api_key_env}" if not key else "package 'mp-api' not installed"
+        if not cfg.phases.mp_optimade:
+            log.warning("[mp-api] %s - skipping", why)
+            return []
+        log.info("[mp-api] %s: using the public OPTIMADE endpoint", why)
+        return _optimade_query(elements)
     docs: list = []
     with MPRester(key) as mpr:
         for sys_ in subsystems(elements):

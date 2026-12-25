@@ -26,7 +26,7 @@ def project(tmp_path, monkeypatch):
     cfg.calc.backend, cfg.calc.device = "emt", "cpu"
     cfg.phases.database_root, cfg.phases.candidates_root = "database", "input/candidates"
     cfg.phases.sources = ["database", "candidates"]
-    cfg.phonon.min_length_A = 8.0
+    cfg.harmonic.min_length_A = 8.0
     cfg.md.n_steps, cfg.md.nblock, cfg.md.min_cell_A = 1000, 5, 8.0
     cfg.analysis.equil_ps, cfg.analysis.block_ps = 0.5, 1.0
     write_phase("input/candidates", "Cu3Au", "L1_2", l1_2("Cu", "Au", 3.75))
@@ -45,7 +45,7 @@ def test_three_stages(project):
     assert [t.tag for t in prep.targets] == ["Cu3Au/L1_2"] and len(prep.competitors) == 2
     target = prep.targets[0]
     plan = ledger.read_plan(target)
-    assert plan.steps == ["relax", "elastic", "phonons", "md"] and plan.md_temperatures_K == [300.0]
+    assert plan.steps == ["relax", "elastic", "harmonic", "md"] and plan.md_temperatures_K == [300.0]
     assert preview_plan(prep)[0]["md cell"]
 
     # nothing computed yet: everything pending, nothing "problematic" except pending
@@ -81,6 +81,37 @@ def test_three_stages(project):
         assert evaluate(target, gates=["structural_transition"], save_figure=False)["structural_transition"]["status"] == "fail"
     assert evaluate(target, gates=["structural_transition"], save_figure=False)["structural_transition"]["status"] != "fail"
     assert all(r["state"] == "done" for r in status() if r["step"] in ledger.ANALYSIS_STEPS)
+
+
+def test_a_finished_md_run_is_continued_not_repeated(project):
+    from ase.io.trajectory import Trajectory
+
+    from heatup.compute.execute import run_plan
+    from heatup.compute.md import extend_md, run_md
+    from heatup.prepare.plan import prepare_project
+
+    cfg.md.n_steps = 200
+    target = prepare_project(project, competitors=False).targets[0]
+    run_plan(steps=["relax"])
+    assert not extend_md(target, 300)                                    # nothing to continue
+    run_md(target, temperature=300.)
+    traj = os.path.join(target.md_run(300), "output.traj")
+    first = [a.positions.copy() for a in Trajectory(traj)]
+    with override(**{"md.timestep_fs": 0.5}):
+        assert not extend_md(target, 300) and os.path.exists(traj)       # other settings: another run
+    cfg.md.max_atoms = (cfg.md.max_atoms or 0) + 500                     # only sizes new cells
+    assert extend_md(target, 300)
+    with override(**{"md.n_steps": 400}):
+        run_md(target, temperature=300.)
+    longer = [a.positions.copy() for a in Trajectory(traj)]
+    assert len(first) == 41 and len(longer) == 81 and all((a == b).all() for a, b in zip(first, longer))
+    assert json.load(open(os.path.join(target.md_run(300), "md.json")))["n_steps"] == 400
+    run_md(target, temperature=300.)                                     # asked for the original length: the longer run serves
+    assert ledger.is_fresh(target, "md", 300) and len(Trajectory(traj)) == 81
+    cfg.md.max_atoms = 5000                                              # another limit, the same cell: still the same run
+    assert ledger.is_fresh(target, "md", 300)
+    cfg.md.min_cell_A = 14.0                                             # a larger cell: another run
+    assert "md.min_cell_A" in ledger.diff(target, "md", 300)
 
 
 def test_unfinished_and_failed_are_reported(project):
@@ -156,18 +187,18 @@ def test_qha_method(project):
     from heatup.compute.execute import run_plan
     from heatup.prepare.plan import prepare_project
 
-    cfg.phonon.min_length_A = 6.0
-    cfg.qha.n_volumes, cfg.qha.temperatures = 5, list(range(0, 601, 100))
-    cfg.hull.temperatures, cfg.hull.phonon_method = list(range(0, 601, 100)), "QHA"
-    cfg.plan.target_steps, cfg.plan.competitor_steps = ["relax", "qha"], ["relax", "qha"]
+    cfg.harmonic.min_length_A = 6.0
+    cfg.quasiharmonic.n_volumes, cfg.quasiharmonic.temperatures = 5, list(range(0, 601, 100))
+    cfg.hull.temperatures, cfg.terms.vibrational = list(range(0, 601, 100)), "quasiharmonic"
+    cfg.plan.target_steps, cfg.plan.competitor_steps = ["relax", "quasiharmonic"], ["relax", "quasiharmonic"]
     target = prepare_project(project).targets[0]
     rows = run_plan()
     assert not [r for r in rows if r["action"] == "failed"], rows
     rep = evaluate(target, gates=["thermodynamic"], save_figure=False)
     th = rep["thermodynamic"]
-    assert th["available"] and th["method"] == "QHA" and th["e_hull_at_T_eV"] < 0.02, th
+    assert th["available"] and th["method"] == "quasiharmonic" and th["e_hull_at_T_eV"] < 0.02, th
     # G = H0 + contribution must reproduce G_QHA of the QHA file (+ nothing else at P = 0, no shifts)
-    q = json.load(open(os.path.join(target.phonon_dir, "qha.json")))
+    q = json.load(open(os.path.join(target.phonon_dir, "quasiharmonic.json")))
     assert abs(np.interp(300, q["temperatures"], q["G_eV_per_atom"]) - np.interp(300, th["temperatures"], th["G_target_eV"])) < 1e-9
     cfg.hull.temperatures = list(range(0, 1501, 50))                # wider than the QHA grid
     th2 = evaluate(target, gates=["thermodynamic"], save_figure=False)["thermodynamic"]
@@ -200,7 +231,7 @@ def test_protocol_is_just_calls(project):
     assert {r["step"] for r in first} == {"relax", "elastic"} and all(r["action"] == "ran" for r in first)
     rest = run_plan()
     assert {r["action"] for r in rest if r["step"] in ("relax", "elastic")} == {"done"}
-    assert {r["step"] for r in rest if r["action"] == "ran"} == {"phonons", "md"}
+    assert {r["step"] for r in rest if r["action"] == "ran"} == {"harmonic", "md"}
     assert not [r for r in rest if r["action"] == "pruned"]
 
 
@@ -258,11 +289,11 @@ def test_fc3_step_and_report(project):
     from heatup.compute.execute import run_plan
     from heatup.prepare.plan import prepare_project
 
-    cfg.phonon.fc_order, cfg.phonon.min_length_A = 3, 6.0
-    cfg.fc3.supercell, cfg.fc3.cutoff_pair_A, cfg.fc3.kappa_mesh_length_A = (2, 2, 2), 3.0, 8.0
-    cfg.fc3.temperatures, cfg.fc3.ratio_warn = [300.0], 1e-9              # any linewidth triggers the flag
+    cfg.harmonic.fc_order, cfg.harmonic.min_length_A = 3, 6.0
+    cfg.perturbative.supercell, cfg.perturbative.cutoff_pair_A, cfg.perturbative.kappa_mesh_length_A = (2, 2, 2), 3.0, 8.0
+    cfg.perturbative.temperatures, cfg.perturbative.ratio_warn = [300.0], 1e-9              # any linewidth triggers the flag
     cfg.plan.gates = ["relax", "mechanical"]
-    cfg.plan.target_steps = ["relax", "fc3"]
+    cfg.plan.target_steps = ["relax", "perturbative"]
     target = prepare_project(project, competitors=False).targets[0]
     rows = run_plan()
     assert [r["action"] for r in rows] == ["ran", "ran"], rows
@@ -281,7 +312,7 @@ def test_prepare_generates_the_task_folders(project):
 
     prepare_project(project)
     base = "database/Cu3Au/L1_2"
-    for d in ("relaxation", "elastic", "phonons", "md/300K"):
+    for d in ("relaxation", "elastic", "phonons/harmonic", "md/300K"):
         assert os.path.isdir(f"{base}/{d}"), d
     rec = json.load(open(f"{base}/md/300K/step_md.json"))
     md = rec["task"]
@@ -291,7 +322,7 @@ def test_prepare_generates_the_task_folders(project):
     assert json.load(open(f"{base}/plan.json"))["options"]["md.n_steps"] == cfg.md.n_steps       # the one place for settings
     assert json.load(open(f"{base}/relaxation/step_relax.json"))["task"]["inputs"] == ["POSCAR"]
     assert open(f"{base}/relaxation/POSCAR").read() == open(f"{base}/POSCAR").read()               # input kept next to CONTCAR
-    assert os.path.isdir("database/Cu/Fm-3m/phonons") and not os.path.exists("database/Cu/Fm-3m/md")   # competitor: relax + phonons
+    assert os.path.isdir("database/Cu/Fm-3m/phonons/harmonic") and not os.path.exists("database/Cu/Fm-3m/md")   # competitor: relax + phonons
     assert {r["state"] for r in status()} == {"pending"}                       # empty folders are not "started"
     assert heatup.PhaseDir(base).md_temperatures(complete=False) == []
     # asking for less removes the tasks that are no longer planned
@@ -335,7 +366,7 @@ def test_md_for_competing_phases_when_asked(project):
 
     prepare_project(project)
     assert not os.path.exists("database/Cu/Fm-3m/md")
-    cfg.plan.competitor_steps = ["relax", "phonons", "md"]
+    cfg.plan.competitor_steps = ["relax", "harmonic", "md"]
     cfg.plan.md_temperatures = None
     prepare_project(project)
     assert os.path.isdir("database/Cu/Fm-3m/md/300K") and os.path.exists("database/Au/Fm-3m/md/300K/step_md.json")
@@ -347,16 +378,16 @@ def test_free_energy_method_decides_what_competitors_need(project):
     from heatup.prepare.plan import prepare_project
 
     prepare_project(project)                                               # default HA: competitors relax + phonons
-    assert ledger.read_plan("database/Cu/Fm-3m").steps == ["relax", "phonons"]
+    assert ledger.read_plan("database/Cu/Fm-3m").steps == ["relax", "harmonic"]
     assert not os.path.exists("database/Cu/Fm-3m/md")
     cfg.plan.competitor_steps = None
-    cfg.hull.phonon_method = "VDOS"
+    cfg.terms.vibrational = "H-TS"
     cfg.md.n_steps, cfg.md.nblock = 600, 5
     prep = prepare_project(project)
-    assert ledger.read_plan("database/Au/Fm-3m").steps == ["relax", "phonons", "md"]    # phonons planned earlier stay (merge)
+    assert ledger.read_plan("database/Au/Fm-3m").steps == ["relax", "harmonic", "md"]    # phonons planned earlier stay (merge)
     assert ledger.read_plan("database/Au/Fm-3m").md_temperatures_K == [300.0]            # the queried material's temperature
     assert os.path.exists("database/Cu/Fm-3m/md/300K/step_md.json")
-    assert ledger.read_plan(prep.targets[0]).options["hull.phonon_method"] == "VDOS"
+    assert ledger.read_plan(prep.targets[0]).options["terms.vibrational"] == "H-TS"
 
 
 def test_vdos_hull_end_to_end(project):
@@ -368,7 +399,7 @@ def test_vdos_hull_end_to_end(project):
     cfg.md.n_steps, cfg.md.nblock, cfg.md.min_cell_A = 1500, 5, 6.0
     cfg.analysis.equil_ps = 0.3
     cfg.plan.gates = ["relax", "thermodynamic"]
-    cfg.hull.phonon_method = "VDOS"
+    cfg.terms.vibrational = "H-TS"
     prep = prepare_project(project)
     target = prep.targets[0]
     assert ledger.read_plan(target).steps == ["relax", "md"]
@@ -379,7 +410,7 @@ def test_vdos_hull_end_to_end(project):
     cfg.hull.phonon_method = None                                           # notebook 3 knows nothing: the plan does
     assert all(r["ok"] for r in run_analysis())
     th = evaluate(target, save_figure=False)["thermodynamic"]
-    assert th["available"] and th["method"] == "VDOS" and th["n_competing"] == 2, th
+    assert th["available"] and th["method"] == "h-ts" and th["n_competing"] == 2, th
     assert th["e_hull_at_T_eV"] < 0.05 and th["overlay"] is None            # a consistent VDOS hull needs no overlay
 
 
@@ -408,14 +439,14 @@ def test_export_inputs_and_external_roundtrip(project):
     from heatup.prepare.export import export_inputs
     from heatup.prepare.plan import prepare_project
 
-    cfg.phonon.min_length_A = 6.0
+    cfg.harmonic.min_length_A = 6.0
     cfg.plan.gates = ["relax", "mechanical", "vibrational"]
     prep = prepare_project(project, competitors=False)
     target = prep.targets[0]
     assert export_inputs(prep)[0]["state"].startswith("skipped")           # not relaxed yet: nothing to build cells from
     run_plan(steps=["relax"])
     rows = {r["step"]: r for r in export_inputs(prep)}
-    assert set(rows) == {"phonons", "elastic", "md"} and {r["state"] for r in rows.values()} == {"written"}
+    assert set(rows) == {"harmonic", "elastic", "md"} and {r["state"] for r in rows.values()} == {"written"}
     base = target.path
     assert os.path.exists(f"{base}/phonons/ha/phonopy_disp.yaml") and os.path.exists(f"{base}/phonons/ha/SPOSCAR")
     assert len(glob.glob(f"{base}/elastic/strain/*/POSCAR")) == 12 and os.path.exists(f"{base}/md/POSCAR")
@@ -431,7 +462,7 @@ def test_export_inputs_and_external_roundtrip(project):
         return a.get_forces()
     disp = sorted(glob.glob(f"{base}/phonons/ha/disp-*"))
     collect_ha(target, np.array([forces(f"{d}/POSCAR") for d in disp]), perfect_forces=forces(f"{base}/phonons/ha/SPOSCAR"))
-    assert ledger.step_state(target, "phonons")[0] == "external"                      # no manifest: accepted as it is
+    assert ledger.step_state(target, "harmonic")[0] == "external"                      # no manifest: accepted as it is
     ext_zpe = json.load(open(f"{base}/phonons/ha.json"))["zpe_eV_per_atom"]
     stresses = {}
     for d in sorted(glob.glob(f"{base}/elastic/strain/*/")):
@@ -446,8 +477,8 @@ def test_export_inputs_and_external_roundtrip(project):
     assert ledger.step_state(target, "elastic")[0] == "external"
 
     # HeatUp's own steps, forced, give the same numbers: both used the same cells
-    with override(**{"run.force": ["phonons", "elastic"]}):
-        run_plan(steps=["phonons", "elastic"])
+    with override(**{"run.force": ["harmonic", "elastic"]}):
+        run_plan(steps=["harmonic", "elastic"])
     assert abs(json.load(open(f"{base}/phonons/ha.json"))["zpe_eV_per_atom"] - ext_zpe) < 1e-9
     assert np.allclose(json.load(open(target.elastic_json))["C_GPa"], ext_C, atol=1e-6)
 
@@ -459,11 +490,11 @@ def test_given_structures_get_contcar_without_any_calculation(project):
     from heatup.prepare.plan import prepare_project
 
     cfg.plan.gates = ["vibrational"]
-    cfg.phonon.min_length_A = 6.0
+    cfg.harmonic.min_length_A = 6.0
     prep = prepare_project(project, competitors=False)
     target = prep.targets[0]
     rows = export_inputs(prep)
-    assert {r["step"] for r in rows} == {"phonons", "md"}
+    assert {r["step"] for r in rows} == {"harmonic", "md"}
     assert os.path.exists(target.contcar) and not os.path.exists(target.energy_json)
     assert (read(target.contcar).positions == read(target.poscar).positions).all() and not target.has_relaxation()
 
@@ -475,9 +506,9 @@ def test_fc3_displacements_are_exported(project):
     from heatup.prepare.export import export_inputs
     from heatup.prepare.plan import prepare_project
 
-    cfg.phonon.fc_order, cfg.phonon.min_length_A = 3, 6.0
-    cfg.fc3.supercell, cfg.fc3.cutoff_pair_A = (2, 2, 2), 3.0
-    cfg.plan.gates, cfg.plan.target_steps = ["relax"], ["relax", "fc3"]
+    cfg.harmonic.fc_order, cfg.harmonic.min_length_A = 3, 6.0
+    cfg.perturbative.supercell, cfg.perturbative.cutoff_pair_A = (2, 2, 2), 3.0
+    cfg.plan.gates, cfg.plan.target_steps = ["relax"], ["relax", "perturbative"]
     prep = prepare_project(project, competitors=False)
     run_plan(steps=["relax"])
     row = export_inputs(prep)[0]
@@ -508,7 +539,7 @@ def test_poscar_in_every_calculation_folder(project):
     from heatup.prepare.export import export_inputs
     from heatup.prepare.plan import prepare_project
 
-    cfg.phonon.min_length_A = 6.0
+    cfg.harmonic.min_length_A = 6.0
     cfg.md.min_cell_A = 6.0
     prep = prepare_project(project, competitors=False)
     target = prep.targets[0]
@@ -526,11 +557,11 @@ def test_failed_export_leaves_no_empty_folder(project):
     from heatup.prepare.export import export_inputs
     from heatup.prepare.plan import prepare_project
 
-    cfg.phonon.max_atoms = 1                                              # no phonon supercell fits
+    cfg.harmonic.max_atoms = 1                                              # no phonon supercell fits
     prep = prepare_project(project, competitors=False)
     run_plan(steps=["relax"])
     rows = {r["step"]: r for r in export_inputs(prep)}
-    assert rows["phonons"]["state"].startswith("failed") and rows["elastic"]["state"] == "written"
+    assert rows["harmonic"]["state"].startswith("failed") and rows["elastic"]["state"] == "written"
     assert not os.path.exists(f"{prep.targets[0].path}/phonons/ha")
 
 

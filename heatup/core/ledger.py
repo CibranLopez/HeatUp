@@ -278,6 +278,23 @@ def set_export(phase, step: str, T: float | None, export: dict) -> None:
     _update(phase, step, T, export=export)
 
 
+_MD_CELL_SIZE = ("md.supercell", "md.min_cell_A", "md.min_cell_floor_A", "md.max_atoms")
+
+
+def _same_md_cell(phase: PhaseDir, T: float | None) -> bool:
+    """Would the current sizing options give the cell that the run at *T* has?  Then a different limit (``md.max_atoms`` 400 -> 600 for a
+    216-atom cell) is no reason to throw the run away."""
+    try:
+        from heatup.core.layout import read_structure
+        from heatup.prepare.export import _md_repetitions
+        unit = read_structure(phase.contcar)
+        n = (read_json(os.path.join(phase.md_run(T), "md.json")) or {}).get("n_atoms")
+        a, b, c = _md_repetitions(unit, cfg.md)
+        return n is not None and int(n) == len(unit) * int(a) * int(b) * int(c)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def diff(phase, step: str, T: float | None = None, calc: bool = True) -> dict:
     """``{key: (saved, current)}`` for everything that differs ({} = fresh)."""
     phase = PhaseDir.of(phase)
@@ -288,7 +305,9 @@ def diff(phase, step: str, T: float | None = None, calc: bool = True) -> dict:
     diffs: dict = {}
     sf = saved.get("fingerprint", {})
     for k, v in fingerprint(step, phase.material, calc).items():
-        if sf.get(k) != v:
+        if step == "md" and k == "md.n_steps" and (sf.get(k) or 0) > v:
+            continue                                         # a run that was continued (extend_md) is the same run, only longer
+        if sf.get(k) != v and not (step == "md" and k in _MD_CELL_SIZE and _same_md_cell(phase, T)):
             diffs[k] = (sf.get(k), v)
     for p in spec.inputs(phase, T):
         name = os.path.basename(p)
@@ -402,13 +421,21 @@ def plan_options(steps) -> dict:
     return out
 
 
+def _only_relaxed(plan: Plan) -> bool:
+    """Has nothing been planned for this phase beyond the relaxation?  Then no result depends on the terms of G it names."""
+    return set(plan.steps) <= {"relax"}
+
+
 def plan_conflicts(existing: Plan, steps, options: dict) -> dict:
     """``{key: (existing, wanted)}``: options of *steps* that *existing* also plans, with a different value.
-    A phase whose results were produced with other settings must not be mixed into a hull (nor silently recomputed)."""
+    A phase whose results were produced with other settings must not be mixed into a hull (nor silently recomputed).
+    The terms of a phase that was only relaxed (a 0 K hull) are free: a later hull with a free energy may choose them."""
     from heatup.core.contributions import canonical                # old and new names of one model are no conflict
     common = [s for s in steps if s in existing.steps]
     out = {k: (existing.options[k], options[k]) for k in sorted(plan_options(common))
            if k in existing.options and k in options and existing.options[k] != options[k]}
+    if _only_relaxed(existing):
+        return {k: v for k, v in out.items() if not k.startswith("terms.")}
     out.update({k: (existing.options[k], options[k]) for k in sorted(options)            # the SAME terms for every phase
                 if k.startswith("terms.") and k in existing.options and canonical(k, existing.options[k]) != canonical(k, options[k])})
     return out
@@ -420,6 +447,8 @@ def merge_plans(existing: Plan, wanted: Plan) -> Plan:
     out = dc.replace(existing)
     out.steps = [s for s in COMPUTE_STEPS if s in existing.steps or s in wanted.steps]
     out.options = {**wanted.options, **existing.options}
+    if _only_relaxed(existing):
+        out.options.update({k: v for k, v in wanted.options.items() if k.startswith("terms.")})
     out.gates = sorted(set(existing.gates) | set(wanted.gates))
     out.md_temperatures_K = sorted(set(existing.md_temperatures_K) | set(wanted.md_temperatures_K))
     return out
@@ -479,6 +508,12 @@ def operating_T(phase, default: float | None = None) -> float:
     if plan and plan.operating_T_K is not None:
         return float(plan.operating_T_K)
     return float(cfg.hull.operating_T if default is None else default)
+
+
+def prune_irrelevant(phase) -> bool:
+    """Skip competitors that cannot take part in the decomposition?  (``plan.prune_irrelevant``, fixed with the window)"""
+    plan = read_plan(phase)
+    return bool((plan.options if plan else {}).get("plan.prune_irrelevant", cfg.plan.prune_irrelevant))
 
 
 def prune_window(phase) -> float | None:

@@ -112,6 +112,7 @@ def _method() -> "str | bool":
 def make_plan(role: str, source: str, steps: list[str], operating_T: float | None = None,
               md_temperatures: list[float] | None = None, gates: list[str] | None = None) -> ledger.Plan:
     opts = ledger.plan_options(steps)
+    opts["plan.prune_irrelevant"] = cfg.plan.prune_irrelevant
     opts["plan.prune_window_eV"] = cfg.plan.prune_window_eV              # project-level; analysis reads it from here
     if gates and "vibrational" in gates:
         opts["vibrational.sources"] = list(cfg.vibrational.sources)      # the evidence the vibrational check reads

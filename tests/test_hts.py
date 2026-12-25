@@ -101,6 +101,31 @@ def test_hopping_ions_are_wrong_and_caught():
     assert bad < -20 and soft_bad > cfg.gates.hts_soft_frac                             # flowing: too stable, flagged
 
 
+@pytest.mark.parametrize("barrier", [0.10, 0.15])
+def test_mobile_ions_are_right_once_anchored(barrier):
+    """Flowing ions at 600 K: plain H-TS is far too stable; from a run where nothing flows, Gibbs-Helmholtz gives the exact G."""
+    from heatup.analyze.trajectory import compute_vdos
+    from heatup.analyze.vibrations import framework_zero_fraction
+    T, H, G, F, direct = [200.0, 300.0, 400.0, 500.0, 600.0], [], [], [], []
+    for t in T:
+        td, epot, f = _ions(*_periodic(barrier), t, 1.25, n=300)
+        v = compute_vdos(td)
+        om, w = v["modes"].physical()
+        r = hts.h_minus_ts(epot, td.n_atoms, t, om, w, n_dof=3 * td.n_atoms)
+        H.append(r["H"]); G.append(r["G_classical"]); F.append(f)
+        direct.append(framework_zero_fraction(v, 2.0, [])[1]["Li"] < cfg.gates.hts_soft_frac)
+    assert direct[0] and not direct[-1] and G[-1] - F[-1] < -0.05                       # plain: > 50 meV too low (6 meV: the 1-2 meV bias at the anchor grows as T/T_a)
+    n = hts.anchored_gibbs(T, H, G, direct)
+    assert abs(n[-1]["G"] - F[-1]) < 0.006 and n[-1]["anchor_T"] == max(t for t, d in zip(T, direct) if d)
+    two = hts.anchored_gibbs([T[0], T[-1]], [H[0], H[-1]], [G[0], G[-1]], [True, False])[-1]        # the two end points only
+    assert abs(two["G"] - F[-1]) < 0.012 and abs(two["G"] - F[-1]) < two["error"]                   # and the error estimate covers it
+
+
+def test_no_anchor_no_correction():
+    n = hts.anchored_gibbs([300.0, 600.0], [0.1, 0.2], [0.0, -0.1], [False, False])
+    assert [x["G"] for x in n] == [0.0, -0.1] and all(x["anchor_T"] is None for x in n)
+
+
 # --------------------------------------------------------------------------------------------------------------- pure formulas
 
 def test_harmonic_crystal_is_exact():
@@ -128,7 +153,11 @@ def test_old_names_mean_h_minus_ts_and_are_no_conflict():
         assert ledger.gate_steps("thermodynamic", old) == ("md",)
     old = ledger.Plan(steps=["relax"], options={"terms.vibrational": "anharmonic"})
     assert ledger.plan_conflicts(old, ["relax"], {"terms.vibrational": "H-TS"}) == {}
-    assert ledger.plan_conflicts(old, ["relax"], {"terms.vibrational": "harmonic"}) != {}
+    # only relaxed: nothing depends on the model yet, a later hull may choose it; once something was computed for a model, it is fixed
+    assert ledger.plan_conflicts(old, ["relax"], {"terms.vibrational": "harmonic"}) == {}
+    assert ledger.merge_plans(old, ledger.Plan(steps=["relax", "harmonic"], options={"terms.vibrational": "harmonic"})).options["terms.vibrational"] == "harmonic"
+    done = ledger.Plan(steps=["relax", "md"], options={"terms.vibrational": "H-TS"})
+    assert ledger.plan_conflicts(done, ["relax"], {"terms.vibrational": "harmonic"}) != {}
 
 
 # ----------------------------------------------------------------------------------------------------------------- the hull
@@ -142,6 +171,11 @@ def _relaxed(root, formula, atoms, e):
     shutil.copy(p.poscar, p.contcar)
     json.dump({"converged": True, "energy_eV_per_atom": e, "enthalpy_eV_per_atom": e, "calculator": "t"}, open(p.energy_json, "w"))
     return p
+
+
+def l1_0_cuau():
+    from ase import Atoms
+    return Atoms("CuAu", scaled_positions=[[0, 0, 0], [.5, .5, .5]], cell=[2.8, 2.8, 3.7], pbc=True)
 
 
 def test_hull_does_not_decide_what_the_model_cannot(tmp_path, monkeypatch):
@@ -170,10 +204,23 @@ def test_hull_does_not_decide_what_the_model_cannot(tmp_path, monkeypatch):
     assert assess()["status"] == "ok"
     why["Cu3Au/x"] = ["Cu diffuses"]                                                     # the target flows: not "stable" either
     assert assess()["status"] == "warn" and assess()["undecided"] == ["Cu3Au/x: Cu diffuses"]
+    G["Cu3Au/x"] = 0.2                                                                   # its G is too low and it is unstable even so
+    why["Cu3Au/x"] = [hts.TOO_LOW + "Cu diffuses"]
+    assert assess()["status"] == "fail" and assess()["undecided"] == []
+    G["Cu3Au/x"] = -0.1
+    assert assess()["status"] == "warn"
     why.clear()
     del G["Au/x"]                                                                        # an element without a free energy
     r = assess()
     assert r["available"] and r["left_out"] == ["Au/x"] and r["status"] == "warn" and "0 K enthalpy" in r["undecided"][0]
+    G["Au/x"] = 0.0
+    _relaxed(tmp_path, "CuAu", l1_0_cuau(), -0.4)                                        # the real product at 0 K has no MD run: the hull has a hole
+    r = assess()
+    assert r["left_out"] == ["CuAu/x"] and r["status"] == "warn" and "without it the hull is 200 meV/atom too high" in r["undecided"][0]
+    _relaxed(tmp_path, "CuAu", l1_0_cuau(), 0.04)                                        # left out as well, but no product at 0 K: no hole
+    assert assess()["left_out"] == ["CuAu/x"] and assess()["undecided"] == [] and assess()["status"] == "ok"
+    G["Cu3Au/x"] = 0.2                                                                   # unstable even against the elements: decided
+    assert assess()["status"] == "fail" and assess()["undecided"] == []
 
 
 # -------------------------------------------------------------------------------------------------------------------- cascade
@@ -252,3 +299,44 @@ def test_cascade_end_to_end_emt(tmp_path, monkeypatch):
     # any level alone, from what is on disk
     for lv in ("0K", "H-TS", "TI"):
         assert cascade.assess_cascade("database/Cu3Au/L1_2", 400.0, levels=[lv])["decided_by"] == lv
+
+
+def test_competitors_that_cannot_matter_are_skipped():
+    """A3B-like target between A2B and AB: the elements and AB3 do not touch its decomposition, whatever 50 meV/atom does to them."""
+    from heatup.analyze.hull import hull_distance, takes_part
+    c = lambda a, b: {k: v / (a + b) for k, v in (("A", a), ("B", b)) if v}
+    refs = {"A": (c(1, 0), 0.0), "B": (c(0, 1), 0.0), "A2B": (c(2, 1), -0.8), "AB": (c(1, 1), -1.0), "AB3": (c(1, 3), -0.6),
+            "A3B2": (c(3, 2), -0.84)}                                                   # 40 meV above the line A2B - AB
+    x = c(5, 4)
+    assert takes_part(x, refs, 0.05) == {"A2B", "AB", "A3B2"} and takes_part(x, refs, 0.01) == {"A2B", "AB"}
+    e = hull_distance(x, -0.9, refs)["e_hull_eV"]
+    far = {k: v if k in takes_part(x, refs, 0.05) else (v[0], v[1] + 0.03 * (len(v[0]) > 1)) for k, v in refs.items()}
+    assert hull_distance(x, -0.9, far)["e_hull_eV"] == pytest.approx(e)                 # moving the others changes nothing
+
+
+def test_pruning_keeps_the_diagram_whole(tmp_path):
+    """The elements are dropped from the calculations, not from the 0 K diagram that decides it."""
+    from ase import Atoms
+    from heatup.analyze.hull import prune_competitors
+    from heatup.prepare.phases import phase_from_dir
+    at = lambda f: Atoms(f, positions=[[1.9 * i, 0, 0] for i in range(len(Atoms(f)))], cell=[12, 12, 12], pbc=True)
+    d = {f: phase_from_dir(_relaxed(tmp_path, f, at(f), e), "x") for f, e in
+         (("Na", 0.0), ("Cl", 0.0), ("Na2Cl", -0.8), ("NaCl", -1.0), ("NaCl3", -0.6), ("Na5Cl4", -0.9))}
+    keep, dropped, _ = prune_competitors(d["Na5Cl4"], [d[f] for f in d if f != "Na5Cl4"], 0.05, True)
+    assert {p.formula for p in keep} == {"Na2Cl", "NaCl"} and {p.formula for p in dropped} == {"Na", "Cl2", "NaCl3"}
+    assert len(prune_competitors(d["Na5Cl4"], [d[f] for f in d if f != "Na5Cl4"], 0.05, False)[0]) == 5
+
+
+def test_doubts_about_the_products_only_count_if_they_can_change_the_verdict():
+    from heatup.analyze.hull import _drop_harmless as f
+    dec = {"FeSe/x": 0.14, "Na2Se/x": 0.86}
+    low, moved = f"FeSe/x: {hts.TOO_LOW}Se hops", "FeSe/x: the framework transformed at 900 K"
+    assert f([moved, low], "T/x", -0.056, dec)[0] == []                                 # 14 % of 100 meV against a margin of 56
+    assert f([moved], "T/x", 0.0, dec)[0] == [moved]                                    # +14 meV would lift it off the hull
+    assert f([low], "T/x", 0.0, dec)[0] == []                                           # G too low: the target is even better
+    assert f([low], "T/x", 0.05, dec)[0] == [low]                                       # not stable, not hopeless: open
+    assert f([moved.replace("FeSe", "Na2Se")], "T/x", -0.056, dec)[0] != []
+    for never in ("FeSe/x: no MD run at or around 400 K (runs: 900 K)", "FeSe/x: no finite-temperature free energy, 0 K enthalpy used"):
+        assert f([never], "T/x", -0.3, dec)[0] == [never]
+    own = f"T/x: {hts.TOO_LOW}Na hops"
+    assert f([own, moved], "T/x", -0.3, dec)[0] == [own, moved] and f([own], "T/x", 0.2, dec)[0] == []

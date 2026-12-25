@@ -76,8 +76,10 @@ def _child_env(material: str | None) -> dict[str, str]:
 
 
 def run_step(step: str, phase_dir: "str | PhaseDir", device: str | None = None,
-             force: bool | None = None, isolated: bool = True, **kwargs: Any) -> bool:
+             force: bool | None = None, isolated: bool | None = None, **kwargs: Any) -> bool:
     """Run one step; returns True on success. Never raises for compute errors.
+
+    ``isolated=None``: in a child process unless ``cfg.run.in_process`` lists the step.
 
     ``force=None`` -> the step is recomputed if it is listed in ``cfg.run.force`` (or "all");
     ``True``/``False`` override the config for this call.  Per-temperature steps (``md``) take ``temperature=``.
@@ -88,6 +90,8 @@ def run_step(step: str, phase_dir: "str | PhaseDir", device: str | None = None,
     tag = f"{phase.tag}:{step}"
     T = kwargs.get("temperature")
 
+    if isolated is None:
+        isolated = step not in config.cfg.run.in_process
     if not isolated:
         try:
             _call(step, phase, device, force, kwargs)

@@ -146,13 +146,28 @@ def refusal_note(tag: str, conflicts: dict) -> str:
             "delete its folder to recompute it with the current settings")
 
 
-def prune_competitors(target: Phase, competitors: list[Phase], window: float | None):
-    """``(keep, dropped, zero_K)``: competitors within *window* eV/atom of the 0 K hull (None = keep all)."""
+def takes_part(target_comp: dict, refs: dict, window: float) -> set[str]:
+    """Names in *refs* (``{name: (composition, H)}``) that would enter the decomposition of *target_comp* if their free energy fell by
+    *window* eV/atom relative to all the others: the only competitors the hull distance of the target can depend on."""
+    out = set()
+    for name, (c, h) in refs.items():
+        low = {**refs, name: (c, h - window)}
+        if hull_distance(target_comp, 0.0, low)["decomposition"].get(name, 0.0) > 1e-6:
+            out.add(name)
+    return out
+
+
+def prune_competitors(target: Phase, competitors: list[Phase], window: float | None, relevant_only: bool | None = None):
+    """``(keep, dropped, zero_K)``: competitors within *window* eV/atom of the 0 K hull (None = keep all) and, with *relevant_only*
+    (default: the plan's ``prune_irrelevant``), able to take part in the decomposition of the target (:func:`takes_part`)."""
     z = zero_k_screen(target, competitors)
+    part = None
+    if window is not None and (ledger.prune_irrelevant(target.phase_dir) if relevant_only is None else relevant_only):
+        part = takes_part(target.composition, {p.tag: (p.composition, z["H0"][p.tag]) for p in competitors if p.tag in z["H0"]}, window)
     keep, dropped = [], []
     for p in competitors:
         d = z["e_above_hull_0K"].get(p.tag)
-        (keep if d is not None and (window is None or d <= window) else dropped).append(p)
+        (keep if d is not None and (window is None or d <= window) and (part is None or p.tag in part) else dropped).append(p)
     return keep, dropped, z
 
 
@@ -181,7 +196,8 @@ def pruned_competitors(target_dirs=None) -> dict[str, str]:
             seen[p.tag] += 1
         for p in dropped:
             d = z["e_above_hull_0K"].get(p.tag)
-            dropped_for[p.tag].append("not on the 0 K hull" if d is None else f"{1e3 * d:.0f} meV/atom above the 0 K hull of {t.tag}")
+            dropped_for[p.tag].append("not on the 0 K hull" if d is None else
+                                        f"cannot take part in the decomposition of {t.tag}" if d <= ledger.prune_window(t) else f"{1e3 * d:.0f} meV/atom above the 0 K hull of {t.tag}")
     out = {}
     for tag, why in dropped_for.items():
         pl = ledger.read_plan(os.path.join(cfg.phases.database_root, *tag.split("/")))
@@ -199,11 +215,11 @@ MD_MODELS = ("h-ts", "ti", "ti_quantum")
 _SAME = object()
 
 
-def _placeholders(elements, comps: dict, keep: list[Phase], T: np.ndarray) -> dict[str, tuple[dict, np.ndarray]]:
+def _placeholders(elements, comps: dict, relaxed: list[Phase], T: np.ndarray) -> dict[str, tuple[dict, np.ndarray]]:
     """0 K enthalpy (constant in T) of the best relaxed phase of every element of *elements* that has none in *comps*."""
     out = {}
     for el in has_element_references(elements, [c for c, _ in comps.values()]):
-        h = [(reference_energy(p.phase_dir), p) for p in keep if set(p.composition) == {el}]
+        h = [(reference_energy(p.phase_dir), p) for p in relaxed if set(p.composition) == {el}]
         h = [(e, p) for e, p in h if e is not None]
         if h:
             e, p = min(h, key=lambda x: x[0])
@@ -221,6 +237,48 @@ def _not_decisive(method, target_dir: PhaseDir, decomposition: dict, placeholder
             d = target_dir if tag == target_dir.tag else PhaseDir.of(os.path.join(root, *tag.split("/")))
             out += [f"{tag}: {r}" for r in hts.unreliable(d, T)]
     return out
+
+
+def _missing_products(target: Phase, relaxed: list[Phase], left_out: list[str]) -> list[str]:
+    """Phases without a free energy whose absence changes the hull under the target already at 0 K.  Without them the target looks more stable
+    than it is, by any amount: Li10GeP2S12 came out 170 meV/atom BELOW the hull at 800 K because Li4GeS4 had no MD run yet."""
+    refs = {p.tag: (p.composition, reference_energy(p.phase_dir)) for p in relaxed}
+    refs = {t: v for t, v in refs.items() if v[1] is not None}
+    e0, out = reference_energy(target.phase_dir), []
+    if e0 is None:
+        return out
+    try:
+        full = hull_distance(target.composition, e0, refs)
+        for tag in left_out:
+            if tag in full["decomposition"]:
+                try:
+                    d = full["e_hull_eV"] - hull_distance(target.composition, e0, {t: v for t, v in refs.items() if t != tag})["e_hull_eV"]
+                except Exception:  # noqa: BLE001 - no hull at all without it
+                    d = np.inf
+                if d > 1e-3:
+                    out.append(f"{tag}: no free energy (no MD run?), and without it the hull is {1e3 * d:.0f} meV/atom too high already at 0 K")
+    except Exception:  # noqa: BLE001
+        return [f"{t}: left out of the hull" for t in left_out]
+    return out
+
+
+def _drop_harmless(reasons: list[str], target_tag: str, e_hull: float, decomposition: dict | None = None) -> tuple[list[str], list[str]]:
+    """``(reasons that still forbid a verdict, reasons that cannot change it)``.
+
+    * unstable: hopping ions of the TARGET make its G too low, so a target above ``gates.hull_fail_eV`` even so is unstable a fortiori;
+    * stable: a decomposition product whose G is too low makes the target look LESS stable than it is; and a doubt about a product that has
+      its own MD run there moves the hull only by its share: with ``gates.hts_doubt_eV`` on every doubtful product the target must still be
+      on the hull.  A product WITHOUT a free energy at that temperature (0 K enthalpy, no run) has no such limit: never harmless."""
+    from heatup.analyze.hts import TOO_LOW
+    own = [r for r in reasons if r.startswith(f"{target_tag}: ")]
+    if e_hull > cfg.gates.hull_fail_eV:
+        if reasons and all(r.startswith(f"{target_tag}: {TOO_LOW}") for r in reasons):
+            return [], reasons
+    elif decomposition and reasons and not own and not any("0 K enthalpy" in r or "no MD run" in r for r in reasons):
+        doubtful = {tag for tag in decomposition for r in reasons if r.startswith(f"{tag}: ") and not r.startswith(f"{tag}: {TOO_LOW}")}
+        if e_hull + cfg.gates.hts_doubt_eV * sum(decomposition[t] for t in doubtful) <= cfg.gates.hull_ok_eV:
+            return [], reasons
+    return reasons, []
 
 
 def assess_thermodynamic_stability(target_dir, operating_T: float | None = None, window=_SAME, write: bool = True) -> dict:
@@ -288,7 +346,7 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None,
                      "- hull distances are not comparable across calculators")
 
     # 4. hull
-    placeholders = _placeholders(target.elements, comps, keep, T) if method in MD_MODELS else {}
+    placeholders = _placeholders(target.elements, comps, competitors, T) if method in MD_MODELS else {}
     if placeholders:
         comps = {**comps, **placeholders}
         flags.append(f"{', '.join(placeholders)}: 0 K enthalpy used as placeholder (no {method} free energy)")
@@ -331,18 +389,34 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None,
     if mism:
         msg += " [calculator mismatch - see flags]"
     undecided = _not_decisive(method, target_dir, decomp, placeholders, op)
+    undecided, one_sided = _drop_harmless(undecided, target_dir.tag, e_T, decomp)
+    holes = _missing_products(target, competitors, [t for t in left_out if t not in placeholders])      # one more competitor can only push the target up: an unstable one stays unstable
+    if e_T <= cfg.gates.hull_fail_eV:
+        undecided = holes + undecided
+    if one_sided:
+        msg += (" (its free energy is underestimated by mobile ions: the true distance is larger)" if e_T > cfg.gates.hull_fail_eV else
+                f" (doubts about the decomposition products cannot change it: {1e3 * cfg.gates.hts_doubt_eV:.0f} meV/atom on each would not)")
+        flags += one_sided
+    per_T: dict[int, list[str]] = {}                       # the same question at every MD temperature of the target: melting at the
+    if method == "h-ts":                                   # hottest run says nothing about the colder ones
+        for t in ledger.md_temperatures(target_dir):
+            if T.min() <= t <= T.max():
+                d_t = scan["decomposition"][int(np.argmin(np.abs(T - t)))]
+                why = _not_decisive(method, target_dir, d_t, placeholders, float(t))
+                e_t = float(np.interp(t, T, scan["e_hull_eV"]))
+                per_T[int(t)] = (holes if e_t <= cfg.gates.hull_fail_eV else []) + _drop_harmless(why, target_dir.tag, e_t, d_t)[0]
     if undecided:
         status = STATUS_WARN
         msg += f" - NOT decisive ({'; '.join(undecided)})" + ("; use the model TI" if method == "h-ts" else "")
 
     res = {"available": True, "status": status, "message": msg, "method": method,
            "operating_T_K": op, "e_hull_at_T_eV": e_T,
-           "decomposition": decomp, "n_competing": len(comps), "undecided": undecided, "left_out": left_out,
+           "decomposition": decomp, "n_competing": len(comps), "undecided": undecided, "undecided_per_T": per_T, "left_out": left_out,
            "n_pruned_0K": len(dropped), "temperatures": T, "e_hull_eV": scan["e_hull_eV"],
            "stable_phases": scan["stable_phases"][i_op],
            "overlay": overlay, "flags": flags,
            "G_target_eV": gt["G_eV_per_atom"], "contributions": gt["contributions"],
-           "competitors": {k: {"formula": next(p.formula for p in keep if p.tag == k)} for k in comps}}
+           "competitors": {k: {"formula": next(p.formula for p in competitors if p.tag == k)} for k in comps}}
     if write:
         write_json(os.path.join(stab, "hull_vs_T.json"), res)
         write_json(os.path.join(stab, "secondary_phases.json"),

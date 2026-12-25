@@ -5,5 +5,9 @@ __pycache__
 *.model
 database*
 candidates*
+
 # Local archive, do not commit
 BaTiO3-database*
+paper*
+Claude outputs*
+*.png
