@@ -48,10 +48,39 @@ def test_a_broken_query_is_no_partial_hull(monkeypatch):
             return _pages(url)
         raise OSError("connection lost")
     monkeypatch.setattr(ph, "_optimade_get", broken)
-    assert ph._mp_query(frozenset({"Li", "S"})) == []
+    with pytest.raises(ph.MPQueryFailed):
+        ph._mp_query(frozenset({"Li", "S"}))
     cfg.phases.mp_optimade = False
     monkeypatch.setattr(ph, "_optimade_get", lambda u: pytest.fail("not allowed"))
     assert ph._mp_query(frozenset({"Li", "S"})) == []
+
+
+def test_no_verdict_on_an_unanswered_query(monkeypatch, tmp_path):
+    """26 Dec 2026: the host was closed, 16 materials were accepted on hulls without the Materials Project phases."""
+    from ase.build import bulk
+
+    import heatup
+    from heatup.analyze.hull import zero_k_hull
+    els = frozenset({"Cu", "Au"})
+    cfg.calc.backend, cfg.calc.device, cfg.run.in_process = "emt", "cpu", ["relax"]
+    cfg.phases.candidates_root, cfg.phases.database_root = str(tmp_path / "c"), str(tmp_path / "d")
+    cfg.phases.sources = ["database", "mp-api"]
+    for f, a in (("Cu", bulk("Cu", "fcc", a=3.7)), ("Au", bulk("Au", "fcc", a=4.1)), ("CuAu", bulk("CuAu", "cesiumchloride", a=3.1))):
+        d = ph.write_phase(str(tmp_path / "d"), f, "x", a)
+        assert heatup.run_step("relax", d)
+
+    def closed(url):
+        raise OSError("403 Forbidden")
+    monkeypatch.setattr(ph, "_optimade_get", closed)
+    assert ph.fetch_mp_phases(els, cfg.phases.candidates_root) == []
+    assert "403" in ph.unanswered_query(els) and "403" in zero_k_hull(d)["undecided"][0]
+    opt = heatup.ScreenOptions(compute=False, gates=["thermodynamic"])
+    r = heatup.screen(d, "pre_md", options=opt, pre_md_hull_reject_eV=1.0)
+    assert r.verdict == "inconclusive" and "NOT decisive" in " ".join(r.reasons)
+    assert heatup.screen(d, "pre_md", options=opt, pre_md_hull_reject_eV=-1.0).verdict == "reject"      # more phases can only raise the distance
+    monkeypatch.setattr(ph, "_optimade_get", lambda u: {"data": [], "meta": {"data_returned": 0}})
+    ph.fetch_mp_phases(els, cfg.phases.candidates_root)                                                 # answered: there are none
+    assert ph.unanswered_query(els) is None and heatup.screen(d, "pre_md", options=opt, pre_md_hull_reject_eV=1.0).verdict == "accept"
 
 
 def test_steps_in_this_process(monkeypatch, tmp_path):

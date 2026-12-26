@@ -280,6 +280,19 @@ def _per_T_gates(rep: dict, temps) -> dict:
     return out
 
 
+def _asked_only(gates: dict, per_T: dict) -> dict:
+    """The gates that look at every MD run on disk, judged at the temperatures that were asked for: the worst of those.  Li6PSe5Br was
+    rejected at 450 and 600 K for a transformation in its 1000 K run."""
+    out = {}
+    for name in ("structural_transition", "vibrational"):
+        at = {t: g[name] for t, g in per_T.items() if name in g}
+        if name not in gates or not at or any(g.status == STATUS_MISSING for g in at.values()):
+            continue
+        worst = max(at, key=lambda t: _RANK.get(at[t].status, 5))
+        out[name] = dc.replace(at[worst], message=f"at {worst} K: {at[worst].message}")
+    return out
+
+
 def _plan_and_run(phase: PhaseDir, stage: str, o: ScreenOptions, T_op: float) -> list[str]:
     """Plan the steps the enabled gates need (target + competitors), run them; returns error messages."""
     from heatup.compute.execute import run_plan
@@ -331,7 +344,9 @@ def _pre_md(phase: PhaseDir, o: ScreenOptions, T_op: float) -> dict:
         hull0 = zero_k_hull(phase)
         if not hull0.get("available"):
             errors.append(f"0 K hull: {hull0.get('message')}")
-        gates["hull_0K"] = (GateResult("hull_0K", STATUS_OK, f"{1e3 * hull0['e_hull_0K_eV']:.1f} meV/atom above the 0 K hull")
+        why = hull0.get("undecided")
+        gates["hull_0K"] = (GateResult("hull_0K", STATUS_MISSING if why else STATUS_OK, f"{1e3 * hull0['e_hull_0K_eV']:.1f} meV/atom above the 0 K hull"
+                                       + (f" - NOT decisive ({'; '.join(why)})" if why else ""))
                             if hull0.get("available") else
                             GateResult("hull_0K", STATUS_MISSING, hull0.get("message", "")))
     vib = th = None
@@ -412,6 +427,8 @@ def screen(sym_dir: "str | os.PathLike | PhaseDir", stage: Stage = "post_md",
                 errors = [f for f in rep["flags"] if f.startswith("[ERROR]")] + run_errors
                 complete = bool(rep["complete"])
                 per_T = _per_T_gates(rep, o.md_temperatures or [T_op])
+                if o.md_temperatures:
+                    gates.update(_asked_only(gates, per_T))
                 verdict, reasons = decide("post_md", gates, None, True, hull_reject_eV=hull_reject,
                                           accept_warn=o.accept_warn, errors=errors)
         except Exception as exc:  # noqa: BLE001

@@ -340,3 +340,14 @@ def test_doubts_about_the_products_only_count_if_they_can_change_the_verdict():
         assert f([never], "T/x", -0.3, dec)[0] == [never]
     own = f"T/x: {hts.TOO_LOW}Na hops"
     assert f([own, moved], "T/x", -0.3, dec)[0] == [own, moved] and f([own], "T/x", 0.2, dec)[0] == []
+
+
+def test_a_hotter_run_does_not_reject_the_temperatures_asked_for():
+    """Li6PSe5Br: asked at 450 and 600 K, rejected for a transformation in its 1000 K run."""
+    from heatup.screen import GateResult, _asked_only
+    G = lambda s, m="": GateResult("structural_transition", s, m)                                        # noqa: E731
+    all_runs = {"structural_transition": G("fail", "Structural transition/instability at 1000K"), "thermodynamic": GateResult("thermodynamic", "warn", "x")}
+    out = _asked_only(all_runs, {450: {"structural_transition": G("ok")}, 600: {"structural_transition": G("warn", "close")}})
+    assert set(out) == {"structural_transition"} and out["structural_transition"].status == "warn" and "600 K" in out["structural_transition"].message
+    assert _asked_only(all_runs, {600: {"structural_transition": G("fail", "0.31 A")}})["structural_transition"].status == "fail"
+    assert _asked_only(all_runs, {600: {"structural_transition": G("missing")}}) == {}                    # nothing at that temperature: as before

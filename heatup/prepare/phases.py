@@ -176,6 +176,10 @@ def scan_root(root: str, elements: frozenset, source: str) -> list[Phase]:
 OPTIMADE_URL = "https://optimade.materialsproject.org/v1/structures"
 
 
+class MPQueryFailed(RuntimeError):
+    """The Materials Project could not be asked: its phases are unknown, which is not the same as "it has none"."""
+
+
 def _optimade_get(url: str) -> dict:
     import json
     import urllib.request
@@ -227,7 +231,7 @@ def _optimade_query(elements: frozenset) -> list:
                     groups[tuple(sorted(e.symbol for e in d.structure.composition.elements))].append(d)
     except (OSError, ValueError, KeyError) as exc:               # an incomplete list would give a wrong hull: all or nothing
         log.warning("[optimade] query failed (%s) - no Materials Project phases", exc)
-        return []
+        raise MPQueryFailed(str(exc)) from exc
     docs = []
     for sys_ in subsystems(elements):
         res = sorted(groups.get(sys_, []), key=lambda d: d.energy_above_hull)[: cfg.phases.mp_max_per_chemsys]
@@ -270,6 +274,19 @@ def _mp_query(elements: frozenset) -> list:
 
 def _mp_index_path(root: str, elements: frozenset) -> str:
     return os.path.join(root, "_mp_index", "-".join(sorted(elements)) + ".json")
+
+
+def _mp_failure_path(root: str, elements: frozenset) -> str:
+    return _mp_index_path(root, elements)[:-5] + ".failed"
+
+
+def unanswered_query(elements) -> str | None:
+    """Why the last Materials Project query for these elements gave nothing (``None``: it was answered, or never made).  Without those
+    phases a hull distance is only a lower bound, so an unstable phase is still unstable, but nothing may be accepted on it."""
+    if "mp-api" not in cfg.phases.sources:
+        return None
+    d = read_json(_mp_failure_path(cfg.phases.candidates_root, frozenset(elements)))
+    return f"the Materials Project query failed ({d['reason']}): competing phases may be missing" if d else None
 
 
 _MP_ID_SUFFIX = re.compile(r"_[a-z]+-\d+(?:-\w+)*$")          # '_mp-1234', '_mvc-5678', '_mp-1234-GGA'
@@ -330,7 +347,15 @@ def fetch_mp_phases(elements: frozenset, root: str, docs: list | None = None,
                 log.info("[mp-api] %s: %d phase(s) from the local index", "-".join(sorted(elements)), len(out))
                 return out
     docs_given = docs is not None
-    docs = _mp_query(elements) if docs is None else docs
+    failure = _mp_failure_path(root, elements)
+    if docs is None:
+        try:
+            docs = _mp_query(elements)
+        except MPQueryFailed as exc:
+            write_json(failure, {"reason": str(exc)[:200]})      # read by the hull: a verdict must not rest on it
+            return []
+    if os.path.exists(failure):
+        os.remove(failure)
     out: list[Phase] = []
     for doc in docs:
         d = write_mp_doc(doc, root)

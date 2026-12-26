@@ -39,7 +39,7 @@ from heatup.analyze.thermo import free_energy, reference_energy
 from heatup.core import ledger
 from heatup.core.config import STATUS_FAIL, STATUS_MISSING, STATUS_OK, STATUS_WARN, cfg
 from heatup.core.layout import PhaseDir, write_json
-from heatup.prepare.phases import Phase, find_competing_phases, phase_from_dir
+from heatup.prepare.phases import Phase, find_competing_phases, phase_from_dir, unanswered_query
 
 log = logging.getLogger("heatup")
 
@@ -390,7 +390,8 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None,
         msg += " [calculator mismatch - see flags]"
     undecided = _not_decisive(method, target_dir, decomp, placeholders, op)
     undecided, one_sided = _drop_harmless(undecided, target_dir.tag, e_T, decomp)
-    holes = _missing_products(target, competitors, [t for t in left_out if t not in placeholders])      # one more competitor can only push the target up: an unstable one stays unstable
+    holes = [w for w in [unanswered_query(target.elements)] if w]
+    holes += _missing_products(target, competitors, [t for t in left_out if t not in placeholders])      # one more competitor can only push the target up: an unstable one stays unstable
     if e_T <= cfg.gates.hull_fail_eV:
         undecided = holes + undecided
     if one_sided:
@@ -457,4 +458,5 @@ def zero_k_hull(target_dir) -> dict:
         return {"available": False, "message": f"0 K hull could not be built: {exc}", "flags": flags,
                 "n_competing": len(ref)}
     return {"available": True, "e_hull_0K_eV": r["e_hull_eV"], "decomposition": r["decomposition"],
-            "stable_phases": r["stable_phases"], "n_competing": len(ref), "flags": flags}
+            "stable_phases": r["stable_phases"], "n_competing": len(ref), "flags": flags,
+            "undecided": [w for w in [unanswered_query(target.elements)] if w]}

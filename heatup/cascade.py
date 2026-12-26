@@ -82,7 +82,8 @@ def _hull(phase: PhaseDir, level: str, T: float, window: float | None) -> dict:
     from heatup.analyze.hull import assess_thermodynamic_stability, zero_k_hull
     if level == "0K":
         h = zero_k_hull(phase)
-        return {**h, "e_hull_eV": h.get("e_hull_0K_eV"), "undecided": [], "left_out": []}
+        e = h.get("e_hull_0K_eV")                    # a missing competitor makes it a lower bound: enough to reject, not to go on without a word
+        return {**h, "e_hull_eV": e, "undecided": (h.get("undecided") or []) if e is not None and e <= cfg.cascade.reject_0K_eV else [], "left_out": []}
     grid = sorted({float(t) for t in np.linspace(0.0, T, max(2, int(T // 50) + 1))})      # TI does not extrapolate: end at T
     with override(**{"terms.vibrational": LEVELS[level], "hull.temperatures": grid}):
         h = assess_thermodynamic_stability(phase, operating_T=T, window=window, write=False)
