@@ -112,6 +112,9 @@ STEPS: dict[str, Step] = {s.name: s for s in [
          _MD_SOURCE, needs=("md",), tier=3, calc=False, per_T=True, group="analysis",
          keys=("analysis.equil_ps", "analysis.stride", "analysis.block_ps", "analysis.mobile_species"),
          version=2),                                        # 2: symmetry operations taken in the starting cell
+    Step("symmetry", "heatup.analyze.trajectory:run_symmetry", lambda p, T: p.md_run(T), ("symmetry.json",),
+         _MD_SOURCE, needs=("md",), tier=3, calc=False, per_T=True, group="analysis",
+         keys=("analysis.equil_ps", "analysis.stride", "analysis.mobile_species")),
 ]}
 COMPUTE_STEPS = tuple(n for n, s in STEPS.items() if s.tier < 3)
 ANALYSIS_STEPS = tuple(n for n, s in STEPS.items() if s.tier == 3)
@@ -435,12 +438,14 @@ def _only_relaxed(plan: Plan) -> bool:
 def plan_conflicts(existing: Plan, steps, options: dict) -> dict:
     """``{key: (existing, wanted)}``: options of *steps* that *existing* also plans, with a different value.
     A phase whose results were produced with other settings must not be mixed into a hull (nor silently recomputed).
-    The terms of a phase that was only relaxed (a 0 K hull) are free: a later hull with a free energy may choose them."""
+    The terms of a phase that was only relaxed (a 0 K hull) are free: a later hull with a free energy may choose them.
+    The size limits of the MD cell are no such setting: every phase has a cell of its own size anyway (``md.max_atoms`` 400 against 600 refused
+    Ag, S and I, and no hull of Ag3SI could be built)."""
     from heatup.core.contributions import canonical                # old and new names of one model are no conflict
     common = [s for s in steps if s in existing.steps]
     options = {k: v for k, v in options.items() if k != "ti.reference"}      # any reference gives the same free energy
     out = {k: (existing.options[k], options[k]) for k in sorted(plan_options(common))
-           if k in existing.options and k in options and existing.options[k] != options[k]}
+           if k in existing.options and k in options and existing.options[k] != options[k] and k not in _MD_CELL_SIZE}
     if _only_relaxed(existing):
         return {k: v for k, v in out.items() if not k.startswith("terms.")}
     out.update({k: (existing.options[k], options[k]) for k in sorted(options)            # the SAME terms for every phase

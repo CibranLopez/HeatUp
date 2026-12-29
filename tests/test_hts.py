@@ -351,3 +351,11 @@ def test_a_hotter_run_does_not_reject_the_temperatures_asked_for():
     assert set(out) == {"structural_transition"} and out["structural_transition"].status == "warn" and "600 K" in out["structural_transition"].message
     assert _asked_only(all_runs, {600: {"structural_transition": G("fail", "0.31 A")}})["structural_transition"].status == "fail"
     assert _asked_only(all_runs, {600: {"structural_transition": G("missing")}}) == {}                    # nothing at that temperature: as before
+
+
+def test_the_size_limit_of_the_md_cell_does_not_refuse_a_competitor():
+    """26 Dec 2026: elements prepared with md.max_atoms=400, target with 600: "0 K hull could not be built"."""
+    from heatup.core import ledger
+    P = ledger.Plan(role="competitor", steps=["relax", "md"], options={"md.max_atoms": 400, "md.timestep_fs": 2.0, "relax.fmax": 0.01})
+    assert ledger.plan_conflicts(P, ["relax", "md"], {"md.max_atoms": 600, "md.timestep_fs": 2.0, "relax.fmax": 0.01}) == {}
+    assert set(ledger.plan_conflicts(P, ["relax", "md"], {"md.max_atoms": 600, "md.timestep_fs": 1.0, "relax.fmax": 0.01})) == {"md.timestep_fs"}

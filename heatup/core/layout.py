@@ -19,7 +19,7 @@ Canonical on-disk layout of one phase, JSON I/O, and the structure helpers share
                             anharmonic.json (summary + ``source``)  source.json  <T>K/vdos.json  <T>K/vdos.png
         md/           POSCAR (supercell) cell.json
             <T>K/     output.traj md.json                   (step ``md``; ``md.json`` is written last = run complete)
-                      mdstats.json transition.json         (analysis steps ``mdstats transition``; ``vdos`` -> phonons/anharmonic/)
+                      mdstats.json transition.json symmetry.json  (analysis steps ``mdstats transition symmetry``; ``vdos`` -> phonons/anharmonic/)
         electronic/ magnetic/ disorder/                     optional data files (see ``analyze.thermo``)
         stability/    report_<stage>.json report_<stage>.png vibrational.png hull_vs_T.json zero_K_hull.json ...
         <step dir>/   POSCAR (the structure it starts from)  step_<step>.json (task / run / result / export: ``core.ledger``)

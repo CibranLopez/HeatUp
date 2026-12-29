@@ -23,6 +23,9 @@ Workflow
    on an element whose free energy is unknown.  For ``H-TS`` / ``TI`` an element without a usable free energy (molten or
    gaseous: O2, S, I2 ...) enters with its 0 K enthalpy as a placeholder - harmless unless the target decomposes into it.
 
+7. the space group of every phase after its NPT run is stored with it (``competitors[tag]["space_group"]``) and a competitor of the same composition
+   that has become the same as the target is flagged.  It never changes the distance or the status.
+
 Not included (documented limitations): gas-phase corrections for O2/N2/F2 references, spin/orbital contributions
 beyond ``magnetic/moments.json``, finite-size / charged defects.
 """
@@ -281,6 +284,37 @@ def _drop_harmless(reasons: list[str], target_tag: str, e_hull: float, decomposi
     return reasons, []
 
 
+def space_group_at(phase_dir, T: float) -> dict | None:
+    """Space group after the NPT run nearest to *T* (:mod:`heatup.analyze.symmetry`); None without a run.  Information only: never raises."""
+    try:
+        from heatup.analyze.trajectory import run_symmetry
+        phase = PhaseDir.of(phase_dir)
+        runs = ledger.md_temperatures(phase)
+        r = run_symmetry(phase, min(runs, key=lambda t: abs(t - T))) if runs else None
+        return r if r and r.get("space_group") else None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("%s: space group at %g K not determined: %s", phase_dir, T, exc)
+        return None
+
+
+def compare_space_groups(target_tag: str, target_comp: dict, target_sg: dict | None, others: dict) -> list[str]:
+    """Phases with the composition of the target that have ITS space group after the NPT runs: possibly one and the same phase by then, and the
+    distance between the two only noise.  *others*: ``{tag: (composition, space group result)}``."""
+    if not target_sg:
+        return []
+    out = []
+    for tag, (comp, sg) in others.items():
+        if not sg or set(comp) != set(target_comp) or max(abs(comp[e] - target_comp[e]) for e in comp) > 1e-6:
+            continue
+        if sg["number"] == target_sg["number"]:                              # ions may move in one of the two only: then its framework is compared
+            common = [a for a in target_sg["atoms"] if a in sg["atoms"]]
+            what = f"the {'-'.join(common)} framework of both is" if sg["framework_only"] or target_sg["framework_only"] else "both are"
+            was = f"{target_sg['start']} and {sg['start']}" if target_sg["start"] != sg["start"] else f"{sg['start']} in both"
+            out.append(f"{target_tag} and {tag}: {what} {sg['space_group']} after the NPT run at {target_sg['temperature_K']:g} K (relaxed: {was}) - "
+                       "they may be the same phase there")
+    return out
+
+
 def assess_thermodynamic_stability(target_dir, operating_T: float | None = None, window=_SAME, write: bool = True) -> dict:
     """Thermodynamic check for one target.  ``operating_T=None`` -> the phase's own value from ``plan.json``;
     ``window``: 0 K pruning window (default: the plan's); ``write=False`` leaves the files in ``stability/`` alone."""
@@ -410,14 +444,27 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None,
         status = STATUS_WARN
         msg += f" - NOT decisive ({'; '.join(undecided)})" + ("; use the model TI" if method == "h-ts" else "")
 
-    res = {"available": True, "status": status, "message": msg, "method": method,
+    # 6. what every phase has become at the operating temperature and at every MD temperature of the target
+    from heatup.analyze.symmetry import describe
+    groups: dict[int, dict[str, dict | None]] = {}
+    in_hull = [q for q in keep if q.tag in comps] if method in MD_MODELS else []
+    for t in sorted({int(round(op)), *(int(x) for x in ledger.md_temperatures(target_dir))}) if ledger.md_temperatures(target_dir) else []:
+        groups[t] = {target_dir.tag: space_group_at(target_dir, t), **{q.tag: space_group_at(q.phase_dir, t) for q in in_hull}}
+        flags += compare_space_groups(target_dir.tag, target.composition, groups[t][target_dir.tag], {q.tag: (q.composition, groups[t][q.tag]) for q in in_hull})
+    now = groups.get(int(round(op)), {})
+    named = [t for t in [target_dir.tag, *sorted(decomp, key=lambda k: -decomp[k])] if now.get(t)]
+    if named:
+        msg += "; space groups after the NPT run: " + ", ".join(f"{t} {describe(now[t])}" for t in dict.fromkeys(named))
+
+    res = {"available": True, "status": status, "message": msg, "method": method, "space_group": now.get(target_dir.tag),
+           "space_groups_per_T": {t: {k: describe(v) for k, v in g.items() if v} for t, g in groups.items()},
            "operating_T_K": op, "e_hull_at_T_eV": e_T,
            "decomposition": decomp, "n_competing": len(comps), "undecided": undecided, "undecided_per_T": per_T, "left_out": left_out,
            "n_pruned_0K": len(dropped), "temperatures": T, "e_hull_eV": scan["e_hull_eV"],
            "stable_phases": scan["stable_phases"][i_op],
            "overlay": overlay, "flags": flags,
            "G_target_eV": gt["G_eV_per_atom"], "contributions": gt["contributions"],
-           "competitors": {k: {"formula": next(p.formula for p in competitors if p.tag == k)} for k in comps}}
+           "competitors": {k: {"formula": next(p.formula for p in competitors if p.tag == k), "space_group": now.get(k)} for k in comps}}
     if write:
         write_json(os.path.join(stab, "hull_vs_T.json"), res)
         write_json(os.path.join(stab, "secondary_phases.json"),

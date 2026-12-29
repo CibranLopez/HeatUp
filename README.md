@@ -8,6 +8,7 @@ Automatic, temperature-aware stability assessment of a crystal with a machine-le
 | **1** mechanical | positive-definite stiffness matrix (Born-Huang)? | relaxed-ion elastic tensor (Voigt/Reuss/Hill moduli) |
 | **0** structural transition | did the structure stay in its basin? | block-averaged positions, cell strain, symmetry breaking in the MD |
 | **2** vibrational | soft modes? | MD VDOS (momenta VACF) and harmonic phonons |
+| *space group after the NPT run* | what has each phase become at T? | time-averaged structure, tolerance from the run's own noise (`md/<T>K/symmetry.json`); listed for the target and every competitor on the hull and in `hull_table`, flagged when two phases have become the same. Information only |
 | **3** thermodynamic | above the T-dependent convex hull? | G(T) = H0 + F_vib + F_el + F_mag + F_conf, the *same* method for every phase |
 
 Compute order is cheapest-first (`relax -> elastic -> [1] -> phonons -> MD -> [0][2] -> hull -> [3]`);

@@ -26,7 +26,13 @@ import os
 import subprocess
 import sys
 import traceback
+from contextlib import contextmanager
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:                                          # Windows
+    fcntl = None
 
 import heatup
 from heatup.compute.calculator import resolve_device
@@ -58,8 +64,26 @@ def _resolve(step: str):
     return getattr(importlib.import_module(mod), fn)
 
 
+@contextmanager
+def _alone(step: str, phase: PhaseDir, T):
+    """Only one program at a time computes a step of a phase; a second one waits, and then finds the result.  26 Dec 2026: two programs ran the
+    same MD of AgSI and wrote into one trajectory.  The lock belongs to the process, so it disappears with it, also when it is killed."""
+    if fcntl is None:                                        # Windows: no lock, as before
+        yield
+        return
+    folder = ledger.STEPS[step].where(phase, T)
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, f".{step}.lock"), "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log.warning("[%s:%s%s] another program is computing it: waiting for its result", phase.tag, step, f" {T:g} K" if T else "")
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
 def _call(step: str, phase: PhaseDir, device: str, force: bool, kwargs: dict) -> None:
-    with ledger.tracking(phase, step, kwargs.get("temperature")):
+    with _alone(step, phase, kwargs.get("temperature")), ledger.tracking(phase, step, kwargs.get("temperature")):
         _resolve(step)(phase, device=device, force=force, **kwargs)
 
 

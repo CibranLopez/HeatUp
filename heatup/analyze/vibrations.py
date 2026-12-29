@@ -242,8 +242,6 @@ def plot_quasiharmonic(rep: dict, ax=None):
 
 def plot_quasiharmonic_result(q: dict, path: str, title: str = "") -> str:
     """``phonons/quasiharmonic/quasiharmonic.png``: imaginary weight per volume, and V_eq(T) with the thermal expansion."""
-    import matplotlib
-    matplotlib.use("Agg", force=False)
     plt = _plt()
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(8, 3.6))
     plot_quasiharmonic(quasiharmonic_report(q), a1)
@@ -285,8 +283,6 @@ def plot_perturbative(res: dict, axes=None):
 
 def plot_perturbative_result(res: dict, path: str, title: str = "") -> str:
     """``phonons/perturbative/perturbative.png``."""
-    import matplotlib
-    matplotlib.use("Agg", force=False)
     plt = _plt()
     fig, axes = plt.subplots(1, 2, figsize=(8, 3.4))
     plot_perturbative(res, axes)
@@ -344,8 +340,6 @@ def plot_anharmonic(phase, temperatures=None, ax_full=None, ax_low=None, window:
 
 def plot_vdos_run(v: dict, T: float, path: str, title: str = "") -> str | None:
     """The figure written next to every ``md/<T>K/vdos.json``: whole spectrum (total and per species) and the low end."""
-    import matplotlib
-    matplotlib.use("Agg", force=False)
     plt = _plt()
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(9, 3.6))
     o, w = v["modes"].omega, v["modes"].weight
@@ -437,8 +431,6 @@ def plot_vibrational(report: dict, sources: list | None = None):
 
 def save_vibrational_figure(phase_dir, vib: dict, sources: list) -> str | None:
     """Write ``stability/vibrational.png`` (called by the vibrational check when ``cfg.vibrational.save_figures``)."""
-    import matplotlib
-    matplotlib.use("Agg", force=False)
     plt = _plt()
     phase = PhaseDir.of(phase_dir)
     path = os.path.join(phase.stability_dir, "vibrational.png")

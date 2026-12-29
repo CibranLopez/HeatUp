@@ -63,9 +63,9 @@ def status(calc: bool = False, include_competing: bool = True, problems_only: bo
 # ---------------------------------------------------------------------------
 
 def run_analysis(phases=None, force=None) -> list[dict]:
-    """Run ``mdstats``, ``vdos`` and ``transition`` for every finished MD run (planned temperatures) of *phases*
+    """Run ``mdstats``, ``vdos``, ``transition`` and ``symmetry`` for every finished MD run (planned temperatures) of *phases*
     (default: everything in ``database_root``): the VDOS and its figure land in ``phonons/anharmonic/<T>K/`` (with the summary
-    ``phonons/anharmonic/anharmonic.json`` and ``source.json``), the other two next to the trajectory in ``md/<T>K/``.
+    ``phonons/anharmonic/anharmonic.json`` and ``source.json``), the others next to the trajectory in ``md/<T>K/``.
     Cached by manifest; a failure is logged and returned, never raised."""
     from heatup.analyze import trajectory
     pds = [PhaseDir.of(p) for p in phases] if phases is not None else list(iter_phase_dirs(cfg.phases.database_root))

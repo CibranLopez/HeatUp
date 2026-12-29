@@ -518,3 +518,24 @@ def run_transition(phase_dir, temperature: float, force: bool | None = None) -> 
         return m
 
     return _cached(phase, "transition", temperature, force, compute, lambda: read_json(out))
+
+
+def run_symmetry(phase_dir, temperature: float, force: bool | None = None) -> dict | None:
+    """Space group of the time-averaged structure of the run ``md/<T>K`` -> ``md/<T>K/symmetry.json`` (:mod:`heatup.analyze.symmetry`);
+    ``space_group`` is None when no species kept a mean site."""
+    from heatup.analyze.symmetry import space_group_after, starting_structure
+    phase = PhaseDir.of(phase_dir)
+    out = os.path.join(phase.md_run(temperature), "symmetry.json")
+
+    def compute():
+        from ase.data import atomic_numbers
+        td = load_trajectory(phase.md_run(temperature))
+        p = td.production()
+        numbers = np.array([atomic_numbers[x] for x in p.symbols])
+        res = space_group_after(p.frac, p.cell, numbers, *starting_structure(phase.md_run(temperature), td.frac[0], td.cell[0], numbers),
+                                mobile=cfg.analysis.mobile_species) or {"space_group": None}
+        res["temperature_K"] = float(temperature)
+        write_json(out, res)
+        return res
+
+    return _cached(phase, "symmetry", temperature, force, compute, lambda: read_json(out))

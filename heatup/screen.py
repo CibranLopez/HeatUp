@@ -273,9 +273,10 @@ def _per_T_gates(rep: dict, temps) -> dict:
             e = float(np.interp(t, Ts, E))
             s = STATUS_OK if e <= g.hull_ok_eV else STATUS_WARN if e <= g.hull_fail_eV else STATUS_FAIL
             why = (th.get("undecided_per_T") or {}).get(t, th.get("undecided"))         # each temperature on its own evidence
+            sg = next(iter(((th.get("space_groups_per_T") or {}).get(t) or {}).values()), None)      # the target comes first
             if (s == STATUS_OK and downgraded) or why:
                 s = STATUS_WARN
-            out[t]["thermodynamic"] = GateResult("thermodynamic", s, f"{1e3 * e:.1f} meV/atom above the hull at {t} K"
+            out[t]["thermodynamic"] = GateResult("thermodynamic", s, f"{1e3 * e:.1f} meV/atom above the hull at {t} K" + (f", space group {sg}" if sg else "")
                                                  + (f" - NOT decisive ({'; '.join(why)})" if why else ""), e)
     return out
 
