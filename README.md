@@ -139,26 +139,40 @@ leaves out the anchor temperature for them; `run.in_process = ["relax"]` loads t
 Exact classical G(T) of the potential, no phonon picture (imaginary harmonic branches, strong anharmonicity and mobile
 ions are fine). Two pieces, both automatic:
 
-1. step `frenkel_ladd` (`ti/frenkel_ladd.json`): NPT at `ti.T_ref` -> mean cell; NVT -> mean positions and a harmonic
-   reference; switch the potential into the reference and back (Langevin BAOAB) -> G(T_ref).
+1. step `frenkel_ladd` (`ti/frenkel_ladd.json`): mean cell at T_ref from the finished run `md/<T_ref>K` (else a short NPT of its
+   own); NVT -> mean positions and a harmonic reference; switch the potential into the reference and back (Langevin BAOAB) ->
+   G(T_ref).
 2. the NPT `md` runs (the same runs as diffusion and VDOS) give H(T); Gibbs-Helmholtz integration from T_ref gives G(T).
 
 ```python
 from heatup.analyze.ti import ladder
 cfg.terms.vibrational = "TI"                  # or "TI_quantum" (+ harmonic zero-point correction)
-cfg.ti.T_ref = 300.0                          # structure must hold, no hopping (checked; metastable is fine)
+cfg.ti.T_ref = 300.0                          # highest anchor temperature; lowered by itself where atoms hop (ti.T_ref_lower)
 cfg.plan.md_temperatures = ladder(T_max=1500, dT=100)     # targets AND competitors; must cover cfg.hull.temperatures
 ```
 
-`ti.reference` chooses the harmonic reference, built from the anchor's own NVT run at no extra cost: `"phonons"` (force
-constants fitted to the forces of the run, positive also where the 0 K phonons are imaginary), `"einstein"` (one spring per
-species) or `"auto"` (default: both are tried on frames they were not built from, and the closer one is used; the Einstein
-crystal is the fallback). The converged G is the same; the closer reference needs shorter switching. The choice and the
-comparison are in `frenkel_ladd.json` under `reference`. Neither reference works where atoms hop.
+`ti.reference` is the harmonic reference, built from the anchor's own NVT run at no extra cost: `"phonons"` (default: force
+constants fitted to the forces of the run, positive also where the 0 K phonons are imaginary; the run is sampled more often, and
+made longer if needed, when the relaxed cell is large; it is never replaced by another reference in silence), `"einstein"` (one
+spring per species) or `"auto"` (both are tried on frames they were not built from, and the closer one is used). The converged G is
+the same; the closer reference needs shorter switching. The spreads of both are in `frenkel_ladd.json` under `reference`. Neither
+works where atoms hop.
 
-Checks reported as flags: atoms leaving their sites at T_ref (anchor invalid -> the phase leaves the hull with the
-reason), symmetry of the averaged structure, forward/backward dissipation, steep H(T) (possible first-order transition
-on the path). For a phase that cannot be anchored at low T (e.g. cubic HfO2), anchor a neighbouring phase and cross the
+T_ref is found automatically: the highest of `ti.T_ref`, `ti.T_ref_lower` (200, 150, 100 K) and the colder MD runs at which no MD
+run shows diffusion; if an atom still leaves its site during the anchor's NVT run, nothing is switched and the next lower one is
+tried (`tried` in the json). Where ions move, the anchor starts from the crystal heated to where they move and cooled slowly
+(`ti.anneal_steps`): relaxed with fixed symmetry, ions can sit on sites that are no minimum (Li6PSe5I: 38 meV/atom too high), and
+settling looks like hopping at any temperature. A few atoms may still flip between neighbouring
+positions: each can hide at most kT ln 2, and the anchor is accepted while their sum stays below `ti.max_hop_error_eV` (1 meV/atom).
+A flag says how far the relaxed structure is above its minimum: its 0 K hull
+distance is too high by that. Above T_ref ions may diffuse: their entropy is in H(T). The runs must then follow H(T) closely:
+`heatup.analyze.ti.missing_temperatures` names the ones still needed (estimate above `ti.max_path_error_eV`), and the cascade and
+`screen` run them by themselves. One limit: an anchor holds ONE arrangement of the ions. If a phase has many arrangements of the
+same energy (partly occupied sites), their entropy never shows in H(T) and G comes out too high, by up to kT ln W.
+
+The hull does not decide (`heatup.analyze.ti.unreliable`) when a run on the path melted, its framework transformed, or the runs are
+too far apart. Reported as flags: symmetry of the averaged structure, forward/backward dissipation, steep H(T) (possible
+first-order transition on the path). For a phase that cannot be anchored at low T (e.g. cubic HfO2), anchor a neighbouring phase and cross the
 transition. Code: `heatup/compute/ti.py`, `heatup/analyze/ti.py`; settings `cfg.ti`.
 
 ## Modules

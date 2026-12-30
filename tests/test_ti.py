@@ -1,4 +1,6 @@
 """Thermodynamic integration (heatup.analyze.ti / heatup.compute.ti): analytic checks, no MLIP."""
+import os
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -218,21 +220,72 @@ def test_phonon_reference_forces_are_gradient_and_modes_positive_when_undersampl
         assert -(ref.energy_forces(p)[0] - ref.energy_forces(q)[0]) / (2 * h) == pytest.approx(g[i, a], abs=1e-6)
 
 
+def test_large_cells_get_enough_frames():
+    assert ti.sampling(5000, 5, 2) == (5000, 5) and ti.sampling(5000, 5, 83) == (5000, 5)            # small cells: as asked
+    for nb in (84, 150, 400, 420, 1000):
+        steps, stride = ti.sampling(5000, 5, nb)
+        assert stride < 5 and steps >= 5000 and len(range(0, steps, stride)) >= 6 * nb
+
+
 def test_choose_reference():
     Phi, m, reps = _lattice()
     T, rng = 400.0, np.random.default_rng(3)
     sym = np.tile(["Mg", "Ni"], len(m) // 2)
     u, f, e, _ = _canonical(Phi, m, T, 80, rng)
-    ref, info = ti.choose_reference(u, f, e, m, sym, reps, T)
-    assert ref.kind == info["used"] == "phonons" and info["sd_phonons_kT"] < 0.2 * info["sd_einstein_kT"]
+    ref, info = ti.choose_reference(u, f, e, m, sym, reps, T)                                        # the default
+    assert ref.kind == info["used"] == info["requested"] == "phonons" and info["sd_phonons_kT"] < 0.2 * info["sd_einstein_kT"]
+    ref, info = ti.choose_reference(u, f, e, m, sym, reps, T, "auto")
+    assert ref.kind == "phonons" and info["sd_phonons_kT"] < 0.2 * info["sd_einstein_kT"]
     ref, info = ti.choose_reference(u, f, e, m, sym, reps, T, "einstein")
     assert ref.kind == "einstein" and info["sd_phonons_kT"] is None
-    ref, info = ti.choose_reference(u, rng.normal(size=f.shape) * 20, e, m, sym, reps, T)            # useless forces
+    bad = rng.normal(size=f.shape) * 20                                                              # useless forces
+    ref, info = ti.choose_reference(u, bad, e, m, sym, reps, T, "auto")
     assert ref.kind == "einstein" and "not closer" in info["note"]
-    ref, info = ti.choose_reference(u[:16], f[:16], e[:16], m, sym, reps, T, "phonons")              # too few frames
-    assert ref.kind == "einstein" and "frames" in info["note"]
+    assert ti.choose_reference(u, bad, e, m, sym, reps, T)[0].kind == "phonons"                      # asked for: kept
+    ref, info = ti.choose_reference(u[:16], f[:16], e[:16], m, sym, reps, T)                         # enough for all frames, not for half
+    assert ref.kind == "phonons" and info["sd_phonons_kT"] is None and "unseen" in info["note"]
+    with pytest.raises(ValueError, match="no phonon reference"):                                     # too few frames: said, not replaced
+        ti.choose_reference(u[:8], f[:8], e[:8], m, sym, reps, T)
+    assert ti.choose_reference(u[:8], f[:8], e[:8], m, sym, reps, T, "auto")[0].kind == "einstein"
     with pytest.raises(ValueError):
         ti.choose_reference(u, f, e, m, sym, reps, T, "debye")
+
+
+def test_phonons_by_default_also_for_a_large_cell(tmp_path):
+    """EMT, 108 atoms without a smaller repeating cell and a run too short for them: more frames, still phonons."""
+    from ase.build import bulk
+    from heatup.compute import ti as cti
+    from heatup.compute.calculator import build_calculator
+    from heatup.core.config import TiCfg, override
+    assert TiCfg().reference == "phonons"
+    with override(**{"calc.backend": "emt", "ti.equil_steps": 1200, "md.timestep_fs": 2.0}):
+        a = bulk("Cu", cubic=True).repeat(3)
+        a.symbols[0] = "Au"
+        a.calc = build_calculator("cpu", material="Cu107Au")
+        from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
+        rng = np.random.default_rng(0)
+        MaxwellBoltzmannDistribution(a, temperature_K=300.0, rng=rng)
+        d = cti._reference(a, 300.0, rng, lambda m: None, (1, 1, 1))
+    assert d["ref"].kind == "phonons" and d["info"]["sd_phonons_kT"] < d["info"]["sd_einstein_kT"], d["info"]
+
+
+def test_old_anchor_stays_valid_with_the_new_default(tmp_path, monkeypatch):
+    """An anchor recorded before ``ti.reference`` existed is not recomputed (hours) because the default became the phonons."""
+    from ase.build import bulk
+    from heatup.core import ledger
+    from heatup.core.config import override
+    from heatup.prepare.phases import write_phase
+    p = write_phase(str(tmp_path), "Cu", "Fm-3m", bulk("Cu"))
+    fp = ledger.fingerprint
+    with override(**{"calc.backend": "emt"}):
+        os.makedirs(os.path.join(p.path, "relaxation"), exist_ok=True)
+        open(p.contcar, "w").write(open(p.poscar).read())
+        monkeypatch.setattr(ledger, "fingerprint", lambda *a, **k: {x: y for x, y in fp(*a, **k).items() if x != "ti.reference"})
+        ledger.record(p, "frenkel_ladd")
+        monkeypatch.setattr(ledger, "fingerprint", fp)
+        assert ledger.is_fresh(p, "frenkel_ladd")
+        with override(**{"ti.T_ref": 200.0}):
+            assert not ledger.is_fresh(p, "frenkel_ladd")
 
 
 @pytest.mark.slow
@@ -259,3 +312,259 @@ def test_both_references_give_the_same_anchor(tmp_path):
     assert p["valid"] and p["reference"]["used"] == "phonons" and e["reference"]["used"] == "einstein"
     assert p["G_ref_eV_per_atom"] == pytest.approx(e["G_ref_eV_per_atom"], abs=1.5e-3)
     assert p["dissipation_meV_per_atom"] < 0.5 * e["dissipation_meV_per_atom"]
+
+
+# ------------------------------------------------------------------------------------------------ the anchor's temperature and the path
+
+def _phase(tmp_path, monkeypatch, runs, anchor=None):
+    """A phase whose MD runs are only told: {T: species that diffuse}; *anchor*: contents of frenkel_ladd.json."""
+    import json
+    from heatup.core import ledger
+    from heatup.core.layout import PhaseDir
+    d = tmp_path / "db" / "LiX" / "P1"
+    (d / "ti").mkdir(parents=True, exist_ok=True)
+    if anchor is not None:
+        (d / "ti" / "frenkel_ladd.json").write_text(json.dumps(anchor))
+    monkeypatch.setattr(ledger, "md_temperatures", lambda p: sorted(runs))
+    monkeypatch.setattr(ti, "_moving", lambda p, t: (runs[int(t)], runs[int(t)], ["Li", "X"]))
+    return PhaseDir(str(d))
+
+
+def test_anchor_temperature_from_the_md_runs(tmp_path, monkeypatch):
+    f = lambda runs: ti.anchor_temperatures(_phase(tmp_path, monkeypatch, runs))
+    assert f({}) == ([300.0, 200.0, 150.0, 100.0], {})
+    assert f({300: [], 600: ["Li"]})[0][0] == 300.0                                     # diffusion only above
+    t, why = f({300: ["Li"], 600: ["Li"]})
+    assert t == [200.0, 150.0, 100.0] and list(why) == [300.0] and "Li already moves in md/300K" in why[300.0]
+    assert f({250: [], 300: ["Li"]})[0] == [250.0, 200.0, 150.0, 100.0]                 # a colder run of its own
+    assert f({80: ["Li"]})[0] == [100.0]                                                # nothing is safe: the lowest is tested
+    with cfg.override(**{"ti.T_ref_lower": ()}):
+        assert f({300: ["Li"]}) == ([300.0], {})                                        # as before: only what was asked
+    p = _phase(tmp_path, monkeypatch, {}, {"valid": False, "T_ref_K": 300.0, "annealed": True})           # invalid anchor of an earlier version
+    assert ti.untried_temperatures(p) == [200.0, 150.0, 100.0]
+    p = _phase(tmp_path, monkeypatch, {}, {"valid": False, "T_ref_K": 100.0, "annealed": True, "tried": [{"T_K": t} for t in (300, 200, 150)]})
+    assert ti.untried_temperatures(p) == []
+
+
+def test_missing_md_runs_on_the_path(tmp_path, monkeypatch):
+    """H = 3 kT + a step of 40 meV between 400 and 500 K."""
+    H = lambda t: 3 * KB_EV * t + (0.04 if t > 450 else 0.0)
+    nodes = [0.0, 150.0, 300.0, 400.0, 500.0, 600.0]
+    p = _phase(tmp_path, monkeypatch, {300: [], 400: [], 500: ["Li"], 600: ["Li"]}, {"valid": True, "T_ref_K": 150.0})
+    monkeypatch.setattr(ti, "enthalpy_points", lambda q: (np.array(nodes), np.array([H(t) for t in nodes]), []))
+    e = ti.path_error(p, 600.0)
+    assert [x[:2] for x in e] == [(150.0, 300.0), (300.0, 400.0), (400.0, 500.0), (500.0, 600.0)]
+    assert e[2][2] == pytest.approx(0.5 * 0.04 * 600 * (1 / 400 - 1 / 500)) and sum(x[2] for x in e) == pytest.approx(e[2][2])
+    assert ti.missing_temperatures(p, 600.0) == []                                      # 6 meV: close enough
+    assert ti.missing_temperatures(p, 800.0) == [800.0]                                 # beyond the runs
+    assert ti.missing_temperatures(p, 300.0) == [] and ti.path_error(p, 100.0)[0][:2] == (0.0, 150.0)
+    nodes[:] = [0.0, 150.0, 300.0, 600.0]                                               # the step anywhere in 300 K
+    assert ti.missing_temperatures(p, 600.0) == [450.0]
+    monkeypatch.setattr("heatup.analyze.trajectory.run_transition", lambda *a, **k: {"per_species": {}, "cell_shape_strain": 0.0, "cell_volume_change": 0.0})
+    p = _phase(tmp_path, monkeypatch, {300: [], 600: ["Li"]})
+    assert ["too far apart" in x for x in ti.unreliable(p, 600.0)] == [True]
+    nodes[:] = [0.0, 150.0, 300.0, 400.0, 500.0, 600.0]
+    p = _phase(tmp_path, monkeypatch, {300: [], 400: [], 500: ["Li"], 600: ["Li"]})
+    assert ti.unreliable(p, 600.0) == []                                                # diffusing ions are no reason
+    p = _phase(tmp_path, monkeypatch, {300: [], 400: [], 500: ["Li"], 600: ["Li", "X"]})
+    assert "molten" in ti.unreliable(p, 600.0)[0] and ti.unreliable(p, 500.0) == []
+    monkeypatch.setattr("heatup.analyze.trajectory.run_transition", lambda q, t: {"per_species": {"X": {"rms_A": 1.2 if t > 550 else 0.1}, "Li": {"rms_A": 3.0 if t > 450 else 0.1}},
+                                                                                 "cell_shape_strain": 0.0, "cell_volume_change": 0.0})
+    p = _phase(tmp_path, monkeypatch, {300: [], 400: [], 500: ["Li"], 600: ["Li"]})
+    assert "transformed at 600 K" in ti.unreliable(p, 600.0)[0] and ti.unreliable(p, 500.0) == []
+
+
+class _Hopping(Calculator):
+    """Framework X on springs; ions Li in a periodic potential (period 2 A, barrier 0.1 eV) fixed to the framework."""
+    implemented_properties = ["energy", "forces"]
+
+    def __init__(self, r0, li, m):
+        super().__init__()
+        self.r0, self.li, self.m = np.array(r0), np.array(li), np.array(m)
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        d = self.atoms.positions - self.r0
+        w = np.where(self.li, 0.0, self.m)[:, None] / self.m[~self.li].sum()
+        s = d - (w * d).sum(0)                                     # relative to the framework's centre of mass
+        q = np.pi
+        g = np.where(self.li[:, None], 0.5 * 0.1 * q * np.sin(q * s), 5.0 * s)
+        e = np.where(self.li[:, None], 0.5 * 0.1 * (1 - np.cos(q * s)), 2.5 * s ** 2).sum()
+        self.results = {"energy": float(e), "forces": -g + w * g.sum(0)}
+
+
+def test_one_flipping_atom_costs_kT_ln2():
+    from heatup.compute.ti import hop_error
+    d = np.zeros(104)
+    assert hop_error(d, 100.0) == (0, 0.0)
+    d[3], d[7] = 1.1, 0.6
+    n, e = hop_error(d, 100.0)
+    assert n == 2 and e == pytest.approx(2 * KB_EV * 100 * np.log(2) / 104) and 1e3 * e < 0.2          # 0.1 meV/atom: harmless
+    assert hop_error(np.full(104, 2.0), 300.0)[1] > 0.01                                               # a superionic crystal: not
+
+
+def test_anchor_with_a_flipping_atom_is_right():
+    """One atom in a double well 0.8 A wide (barrier 0.02 eV) among 63 harmonic ones: the switched F agrees with the exact integral."""
+    from ase import units
+    from heatup.compute import ti as cti
+    from heatup.analyze.ti import PhononReference  # noqa: F401 - the reference that is fitted
+
+    n, T, k = 64, 100.0, 3.0
+    rng = np.random.default_rng(5)
+    a = Atoms(["Li"] * n, positions=np.stack(np.meshgrid(*[np.arange(4) * 3.0] * 3, indexing="ij"), -1).reshape(-1, 3), cell=[12.0] * 3, pbc=True)
+    r0, h, B = a.positions.copy(), 0.4, 0.02
+
+    class Wells(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            d = self.atoms.positions - r0
+            c = d[1:].mean(0)                                                  # translation invariant: relative to the other atoms
+            s = d - c
+            g = k * s
+            x = s[0, 0]
+            e = 0.5 * k * (s[1:] ** 2).sum() + 0.5 * k * (s[0, 1:] ** 2).sum() + B * ((x / h) ** 2 - 1) ** 2
+            g[0, 0] = 4 * B * x / h ** 2 * ((x / h) ** 2 - 1)
+            f = -g
+            f[1:] += g.sum(0) / (n - 1)
+            self.results = {"energy": float(e), "forces": f}
+
+    pot = Wells()
+    a.calc = pot
+    from ase.md.velocitydistribution import MaxwellBoltzmannDistribution
+    MaxwellBoltzmannDistribution(a, temperature_K=T, rng=rng)
+    with cfg.override(**{"md.timestep_fs": 2.0, "ti.equil_steps": 12000, "ti.switch_equil_steps": 2000, "ti.switch_steps": 12000, "ti.spring_equil_steps": 1000}):
+        d = cti._reference(a, T, rng, lambda m: None, (1, 1, 1))
+        w = [cti._cycle(a, pot, d["ref"], T, rng, lambda m: None, i, d["r0"]) for i in range(2)]
+    F = d["ref"].free_energy(T) - np.mean([(x["W_forward_eV"] - x["W_backward_eV"]) / 2 for x in w])
+    # exact: the same crystal with a harmonic atom 0, whose F is that of the matrix of second derivatives, times the ratio of the integrals over x
+    H = np.eye(3 * n) * k
+    P = np.zeros((3 * n, 3 * n))
+    for i in range(3):
+        col = np.zeros(3 * n)
+        col[3 + i::3] = 1.0 / (n - 1)
+        P[i::3] = np.repeat(col[None], n, 0)
+    J = np.eye(3 * n) - P
+    m = a.get_masses()[0]
+    om2 = np.sort(np.linalg.eigvalsh(J.T @ H @ J / m))[3:]
+    hw = units._hbar * np.sqrt(om2 * units._e / units._amu * 1e20) / units._e
+    x = np.linspace(-2, 2, 20001)
+    kT = KB_EV * T
+    ratio = np.trapezoid(np.exp(-B * ((x / h) ** 2 - 1) ** 2 / kT), x) / np.trapezoid(np.exp(-0.5 * k * x ** 2 / kT), x)
+    exact = kT * np.log(hw / kT).sum() - kT * np.log(ratio)
+    assert (F - exact) / n == pytest.approx(0.0, abs=3e-4)                                             # eV/atom
+
+
+def _ramp_nvt(atoms, T1, T2, steps, P_GPa, rng):
+    from heatup.compute import ti as cti
+    for k in range(4):
+        dyn = cti._dyn(atoms, T1 + (T2 - T1) * (k + 0.5) / 4, rng)
+        for _ in range(steps // 4):
+            dyn.step()
+
+
+def test_anchor_goes_down_until_nothing_hops(tmp_path, monkeypatch):
+    """Ions that hop at 300 K: found in the NVT run, nothing switched there, valid anchor further down."""
+    import json
+    from ase.build import bulk
+    from heatup.compute import ti as cti
+    from heatup.core import ledger
+    from heatup.prepare.phases import write_phase
+    unit = bulk("LiCl", "rocksalt", a=4.0, cubic=True)
+    p = write_phase(str(tmp_path / "db"), "LiCl", "Fm-3m", unit)
+    os.makedirs(os.path.join(p.path, "relaxation"), exist_ok=True)
+    open(p.contcar, "w").write(open(p.poscar).read())
+    open(os.path.join(p.path, "relaxation", "energy.json"), "w").write(json.dumps({"energy_eV": 0.0, "enthalpy_eV_per_atom": 0.0, "converged": True}))
+    made = {}
+
+    def potential(device, material=None, **k):
+        a, _ = cti.build_ti_cell(p)
+        made["n"] = len(a)
+        return _Hopping(a.positions, a.numbers == 3, a.get_masses())
+
+    monkeypatch.setattr(cti, "build_calculator", potential)
+    monkeypatch.setattr(cti, "release_calculator", lambda c: None)
+    monkeypatch.setattr(cti, "_npt", lambda a, *x: {"V_mean_A3": a.get_volume(), "V_std_A3": 0.0, "Epot_mean_eV": 0.0, "V_drift_rel": 0.0, "cell": a.cell.array.copy()})
+    monkeypatch.setattr(type(p), "has_relaxation", lambda self: True)
+    monkeypatch.setattr(cti, "_ramp", _ramp_nvt)
+    with cfg.override(**{"calc.backend": "emt", "ti.supercell": (2, 2, 2), "md.timestep_fs": 1.0, "ti.equil_steps": 6000, "ti.switch_equil_steps": 1000,
+                         "ti.switch_steps": 3000, "ti.spring_equil_steps": 500}):
+        cti.run_frenkel_ladd(p)
+        f = json.load(open(os.path.join(p.ti_dir, "frenkel_ladd.json")))
+        assert f["valid"] and f["T_ref_K"] < 300 and f["T_ref_requested_K"] == 300 and f["tried"][0]["T_K"] == 300 and "moved up to" in f["tried"][0]["reason"]
+        assert any("instead of 300 K" in x for x in f["flags"])
+        text = open(os.path.join(p.ti_dir, "ti.log")).read()
+        assert "moved" in text and "repeat 1" not in text[:text.index("moved")]                                                  # nothing switched at 300 K
+        assert f["hop_error_eV_per_atom"] <= 1e-3 and abs(f["dissipation_meV_per_atom"]) <= 1.0
+        assert ledger.is_fresh(p, "frenkel_ladd")
+    with cfg.override(**{"calc.backend": "emt", "ti.supercell": (2, 2, 2), "md.timestep_fs": 1.0, "ti.equil_steps": 6000, "ti.T_ref_lower": ()}):
+        cti.run_frenkel_ladd(p, force=True)
+        f = json.load(open(os.path.join(p.ti_dir, "frenkel_ladd.json")))
+        assert not f["valid"] and "moved up to" in f["invalid_reasons"][0]
+        assert ledger.is_fresh(p, "frenkel_ladd")                                       # nothing left to try with these settings
+        with cfg.override(**{"ti.T_ref_lower": (150.0,)}):
+            assert not ledger.is_fresh(p, "frenkel_ladd")
+
+
+def test_ions_relaxed_onto_a_saddle_are_annealed_first(tmp_path, monkeypatch):
+    """Li left 1 A from its minimum by a relaxation with fixed symmetry, and moving in the MD at 300 K: heated, cooled, then anchored."""
+    import json
+    from ase.build import bulk
+    from heatup.compute import ti as cti
+    from heatup.core import ledger
+    from heatup.prepare.phases import write_phase
+    p = write_phase(str(tmp_path / "db"), "LiCl", "Fm-3m", bulk("LiCl", "rocksalt", a=4.0, cubic=True))
+    os.makedirs(os.path.join(p.path, "relaxation"), exist_ok=True)
+    open(p.contcar, "w").write(open(p.poscar).read())
+    open(os.path.join(p.path, "relaxation", "energy.json"), "w").write(json.dumps({"energy_eV": 0.0, "enthalpy_eV_per_atom": 0.6, "converged": True}))
+
+    def potential(device, material=None, **k):
+        a, _ = cti.build_ti_cell(p)
+        li = a.numbers == 3
+        return _Hopping(a.positions + np.where(li, 1.0, 0.0)[:, None], li, a.get_masses())           # the start is the top of all three barriers
+
+    monkeypatch.setattr(cti, "build_calculator", potential)
+    monkeypatch.setattr(cti, "release_calculator", lambda c: None)
+    monkeypatch.setattr(cti, "_ramp", _ramp_nvt)
+    monkeypatch.setattr(cti, "_npt", lambda a, *x: {"V_mean_A3": a.get_volume(), "V_std_A3": 0.0, "Epot_mean_eV": 0.0, "V_drift_rel": 0.0, "cell": a.cell.array.copy()})
+    monkeypatch.setattr(type(p), "has_relaxation", lambda self: True)
+    monkeypatch.setattr(ledger, "md_temperatures", lambda q: [300])
+    monkeypatch.setattr(ti, "_moving", lambda q, t: (["Li"], ["Li"], ["Li", "Cl"]))
+    with cfg.override(**{"calc.backend": "emt", "ti.supercell": (2, 2, 2), "md.timestep_fs": 1.0, "ti.equil_steps": 4000, "ti.switch_equil_steps": 1000,
+                         "ti.switch_steps": 3000, "ti.spring_equil_steps": 500, "ti.anneal_steps": 6000}):
+        cti.run_frenkel_ladd(p)
+        f = json.load(open(os.path.join(p.ti_dir, "frenkel_ladd.json")))
+        assert f["valid"] and f["annealed"] and f["T_ref_K"] < 300 and f["reference"]["used"] == "phonons", f.get("tried")
+        assert f["minimum_below_relaxed_eV_per_atom"] == pytest.approx(-0.15, abs=0.01)                 # half of the atoms, 3 x 0.1 eV
+        assert any("is no minimum: 150 meV/atom" in x or "is no minimum: 1" in x for x in f["flags"]) and f["H_from"] == "npt"
+        monkeypatch.setattr(ledger, "md_temperatures", lambda q: [])
+        assert ti.enthalpy_points(p)[1][0] == pytest.approx(0.45, abs=0.01)                             # the 0 K point is that of the minimum
+        monkeypatch.setattr(ledger, "md_temperatures", lambda q: [300])
+        json.dump({"valid": False, "T_ref_K": 100.0, "tried": [{"T_K": t} for t in (300, 200, 150, 100)]}, open(os.path.join(p.ti_dir, "frenkel_ladd.json"), "w"))
+        assert ti.untried_temperatures(p) == [200.0, 150.0, 100.0]                                      # never annealed: worth another try
+
+
+def test_anchor_takes_the_cell_of_the_md_run(tmp_path):
+    """EMT Cu: with md/300K on disk no NPT of its own, and the same G within the noise."""
+    import json
+    from ase.build import bulk
+    from heatup.compute.runtime import run_step
+    from heatup.prepare.phases import write_phase
+    from heatup.prepare.export import build_md_cell
+    p = write_phase(str(tmp_path / "db"), "Cu", "Fm-3m", bulk("Cu"))
+    with cfg.override(**{"calc.backend": "emt", "phases.database_root": str(tmp_path / "db"), "run.in_process": ["relax", "md", "frenkel_ladd"], "md.supercell": (5, 5, 5), "md.timestep_fs": 2.0,
+                         "md.n_steps": 3000, "md.nblock": 5, "analysis.equil_ps": 2.0, "ti.supercell": (3, 3, 3), "ti.npt_steps": 4000, "ti.equil_steps": 2000,
+                         "ti.switch_equil_steps": 500, "ti.switch_steps": 2000, "ti.spring_equil_steps": 500}):
+        assert run_step("relax", p)
+        build_md_cell(p)
+        assert run_step("md", p, temperature=300)
+        r = {}
+        for reuse in (True, False):
+            with cfg.override(**{"ti.reuse_md": reuse}):
+                assert run_step("frenkel_ladd", p, force=True)
+            r[reuse] = json.load(open(os.path.join(p.ti_dir, "frenkel_ladd.json")))
+    a, b = r[True], r[False]
+    assert a["H_from"] == "md/300K" and a["H_n_atoms"] == 125 and a["n_atoms"] == 27 and a["steps"]["npt"] == 0 and b["H_from"] == "npt"
+    assert a["V_A3_per_atom"] == pytest.approx(b["V_A3_per_atom"], rel=5e-3)
+    assert a["G_ref_eV_per_atom"] == pytest.approx(b["G_ref_eV_per_atom"], abs=2e-3)

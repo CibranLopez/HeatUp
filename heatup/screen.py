@@ -321,6 +321,11 @@ def _plan_and_run(phase: PhaseDir, stage: str, o: ScreenOptions, T_op: float) ->
             prepare_competitors([phase], steps=csteps, md_temperatures=o.competitor_md_temperatures)
     # only what THIS stage needs: a competing phase may still have the MD of another target's plan pending, which a 0 K hull does not use
     rows = run_plan([phase], device=o.device, steps=sorted(set(tsteps) | set(csteps)), include_competing="thermodynamic" in enabled)
+    if stage != "pre_md" and "frenkel_ladd" in tsteps:               # TI: runs that the integration of a phase still needs
+        from heatup.compute.execute import _phases
+        from heatup.compute.ti import complete_ladder
+        t, comps = _phases([phase], "thermodynamic" in enabled)
+        complete_ladder([*t, *comps], float(max(o.md_temperatures or [T_op])), device=o.device)
     return [f"{r['step']} failed: {r['detail']}".strip(": ") for r in rows
             if r["phase"] == phase.tag and r["action"] == "failed"]
 

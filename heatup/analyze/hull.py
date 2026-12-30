@@ -233,12 +233,13 @@ def _placeholders(elements, comps: dict, relaxed: list[Phase], T: np.ndarray) ->
 def _not_decisive(method, target_dir: PhaseDir, decomposition: dict, placeholders, T: float) -> list[str]:
     """Reasons why the hull distance at *T* must not be turned into a verdict ([] = it may)."""
     out = [f"{tag}: no finite-temperature free energy, 0 K enthalpy used" for tag in decomposition if tag in placeholders]
-    if method == "h-ts":
-        from heatup.analyze import hts
+    if method in MD_MODELS:
+        from heatup.analyze import hts, ti
+        why = hts.unreliable if method == "h-ts" else ti.unreliable
         root = os.path.dirname(os.path.dirname(target_dir.path))
         for tag in [target_dir.tag] + [t for t in decomposition if t != target_dir.tag and t not in placeholders]:
             d = target_dir if tag == target_dir.tag else PhaseDir.of(os.path.join(root, *tag.split("/")))
-            out += [f"{tag}: {r}" for r in hts.unreliable(d, T)]
+            out += [f"{tag}: {r}" for r in why(d, T)]
     return out
 
 
@@ -433,7 +434,7 @@ def assess_thermodynamic_stability(target_dir, operating_T: float | None = None,
                 f" (doubts about the decomposition products cannot change it: {1e3 * cfg.gates.hts_doubt_eV:.0f} meV/atom on each would not)")
         flags += one_sided
     per_T: dict[int, list[str]] = {}                       # the same question at every MD temperature of the target: melting at the
-    if method == "h-ts":                                   # hottest run says nothing about the colder ones
+    if method in MD_MODELS:                                # hottest run says nothing about the colder ones
         for t in ledger.md_temperatures(target_dir):
             if T.min() <= t <= T.max():
                 d_t = scan["decomposition"][int(np.argmin(np.abs(T - t)))]

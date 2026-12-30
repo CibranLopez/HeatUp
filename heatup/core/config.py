@@ -257,12 +257,27 @@ class TiCfg(Frozen):
     (``heatup.analyze.ti.ladder``).  Pressure: ``md.pressure_GPa``.  Costs (potential calls) ~ npt + equil +
     n_repeats * (switch_equil + 2 switch) steps; validate ``switch_steps`` once per material family (doubling it should
     change G by < ~1 meV/atom)."""
-    #: anchor temperature (K): the structure must hold and no atom may hop (checked); metastable phases are fine
+    #: highest temperature (K) for the anchor: the structure must hold and no atom may hop there; metastable phases are fine.
+    #: Checked, and corrected without asking: see ``T_ref_lower``
     T_ref: float = 300.0
+    #: tried in this order, with the colder MD runs of the phase, where something hops at ``T_ref`` (known from its MD runs, or seen
+    #: in the anchor's own NVT run before any switching).  () = never: the anchor is then invalid.  Classical, so any T is allowed
+    T_ref_lower: tuple = (200.0, 150.0, 100.0)
+    #: a few atoms may flip between neighbouring positions: an atom on the move adds at most kT ln 2 to the free energy that the anchor can
+    #: miss, very little at low T.  Allowed while the sum over all atoms that moved stays below this (eV/atom) and the switching
+    #: dissipates less than ``max_dissipation_meV``; 0 = no atom may move
+    max_hop_error_eV: float = 0.001
+    #: length of heating (first third) and slow cooling before the anchor of a phase whose ions move: relaxing with fixed symmetry can
+    #: leave them on sites that are no minimum (Li6PSe5I: 38 meV/atom too high), and settling looks like hopping at any temperature.
+    #: Used when an MD run at ``T_ref`` or below shows motion, or when an atom leaves its site in the anchor.  0 = never
+    anneal_steps: int = 15_000
+    #: the mean cell and enthalpy of a finished NPT run ``md/<T_ref>K`` replace the anchor's own NPT run (same potential, pressure and
+    #: relaxed cell, no transition during the run; else the anchor makes its own)
+    reuse_md: bool = True
     #: harmonic reference of the switching, built from the anchor's own NVT run: "phonons" (force constants fitted to its
-    #: forces) | "einstein" (one spring per species) | "auto" (the closer of the two on frames not used to build them).  The
-    #: converged free energy is the same; the closer reference needs fewer ``switch_steps``
-    reference: str = "auto"
+    #: forces; never replaced by another one) | "einstein" (one spring per species) | "auto" (the closer of the two on frames not
+    #: used to build them).  The converged free energy is the same; the closer reference needs fewer ``switch_steps``
+    reference: str = "phonons"
     #: None -> ``md.timestep_fs``
     timestep_fs: float | None = None
     #: Langevin time constant of the atoms (fs); the cell's is 20x this (LangevinBAOAB default)
@@ -271,6 +286,8 @@ class TiCfg(Frozen):
     hydrostatic: bool = False
     npt_steps: int = 20_000
     equil_steps: int = 10_000
+    #: frames of the NVT run used for the reference; taken more often, and the run made longer, if the phonons of a large
+    #: relaxed cell need more of them (``analyze.ti.sampling``)
     sample_stride: int = 5
     switch_equil_steps: int = 5_000
     switch_steps: int = 30_000
@@ -290,6 +307,9 @@ class TiCfg(Frozen):
     h_poly_degree: int = 3
     max_drift_A: float = 0.5
     max_dissipation_meV: float = 1.0
+    #: largest error of integrating H(T) between the MD runs from T_ref to T (eV/atom at T; estimate, ``analyze.ti.path_error``).  Above
+    #: it the cascade and ``screen`` add MD runs in between, and the hull does not decide without them
+    max_path_error_eV: float = 0.010
     cp_jump_factor: float = 2.0
     symprec_avg: float = 0.15
     quantum_warning_K: float | None = 300.0

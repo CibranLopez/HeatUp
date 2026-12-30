@@ -185,6 +185,9 @@ def screen_cascade(targets, operating_T: float | None = None, levels=None, md_te
                     extend_plan(c, steps, md_T, like=like)
                 log.info("cascade %s: %s + %d competitor(s), MD at %s K", level, p.tag, len(comps), ", ".join("%g" % t for t in md_T))
                 run_plan([p, *comps], device=device, steps=steps, include_competing=False)
+                if "frenkel_ladd" in steps:                          # runs that the integration of a phase still needs
+                    from heatup.compute.ti import complete_ladder
+                    complete_ladder([p, *comps], temps[p.tag], device=device)
         for p in alive:
             results[p.tag] = assess_cascade(p, temps[p.tag], levels)
         alive = [p for p in alive if results[p.tag]["needs"] in levels[i + 1:]]       # passed this level, waits for a later one

@@ -15,7 +15,7 @@ branches and strong anharmonicity), in two pieces:
    one dynamical matrix per wave vector of the supercell; positive also where the static crystal has imaginary branches)
    or an **Einstein crystal** (:class:`EinsteinReference`: one spring per species, k = 3 kT / <|u|^2>).  The converged free
    energy is the same; the closer reference dissipates less and scatters less for the same ``ti.switch_steps``.  Both bind
-   every atom to its site, so neither can be used where atoms hop.  :func:`choose_reference` decides.
+   every atom to its site, so neither can be used where atoms hop.  Default: the phonons, always (:func:`choose_reference`).
 
    Both act on displacements relative to the centre of mass, so both
    Hamiltonians are translation invariant: no centre-of-mass singularity and no correction term.  Free energies are
@@ -33,9 +33,14 @@ branches and strong anharmonicity), in two pieces:
    H(T) is piecewise linear between the data points and integrated exactly; the classical limit H(0) = H0 (relaxed
    enthalpy) is the node at 0 K, so G(0) = H0.  No extrapolation: the hull's temperatures must lie inside the data.
 
-Validity (all checked and reported as flags): the structure must hold and no atom may hop during the anchor (else the
-result is marked invalid and the phase leaves the hull with the reason); the path T_ref -> T must be reversible (a
-first-order transition shows up as a jump of H(T): flagged).  ``TI_quantum`` adds F_Q - F_cl of the harmonic modes
+Which T_ref (:func:`anchor_temperatures`): the highest of ``ti.T_ref``, ``ti.T_ref_lower`` and the colder MD runs at which nothing
+diffuses; the anchor tests it and goes on to the next lower one if an atom leaves its site.  Above T_ref ions may diffuse: their
+entropy is in H(T).  The runs between T_ref and T must be close enough to follow H(T) through the onset (:func:`path_error`);
+:func:`missing_temperatures` names the ones to add.
+
+Validity (:func:`unreliable`: the hull then does not decide; the rest are flags): no temperature without hops (the anchor is
+invalid and the phase leaves the hull with the reason); a run on the path that melted or whose framework transformed (the path
+T_ref -> T must be reversible; a first-order transition is a jump of H(T)); runs too far apart.  ``TI_quantum`` adds F_Q - F_cl of the harmonic modes
 (zero-point energy and low-T quantum statistics; harmonic level, needs the ``harmonic`` step).
 
 Plan the MD ladder from about T_ref to the top of the hull grid (``ladder``), for targets AND competitors.
@@ -252,15 +257,27 @@ def fit_einstein_reference(pos, masses_amu, symbols, T: float) -> EinsteinRefere
     return EinsteinReference(r0, k, masses_amu)
 
 
-REFERENCES = ("auto", "phonons", "einstein")
+REFERENCES = ("phonons", "einstein", "auto")
 
 
-def choose_reference(pos, forces, epot, masses_amu, symbols, reps, T: float, kind: str = "auto"):
+def sampling(steps: int, stride: int, n_cell: int) -> tuple[int, int]:
+    """``(steps, stride)`` of the production half of the NVT run so that the phonons of a cell of *n_cell* atoms can be fitted
+    (6 frames per atom, :func:`fit_phonon_reference`) and, where the run allows it, also from half of the frames (12), which is what
+    their quality is measured with.  Only ever samples more, never less, than asked."""
+    need = 6 * int(n_cell)
+    stride = max(1, min(int(stride), int(steps) // (2 * need)))
+    return max(int(steps), 2 * need if stride == 1 and steps < 2 * need else 0), stride
+
+
+def choose_reference(pos, forces, epot, masses_amu, symbols, reps, T: float, kind: str = "phonons"):
     """``(reference, info)`` of the anchor from the frames of its NVT run.
 
-    ``auto``: both references are built from the first half of the frames and tried on the second half; the one with the
-    smaller standard deviation of U - U_E (what makes the switching dissipate) is taken and rebuilt from all frames.
-    ``phonons`` skips the comparison.  The Einstein crystal is used whenever the phonons cannot be built."""
+    ``phonons`` (default): always the phonons; ``ValueError`` if they cannot be built, never another reference in silence.
+    ``einstein``: always the Einstein crystal.
+    ``auto``: both are built from the first half of the frames and tried on the second half; the one with the smaller standard
+    deviation of U - U_E (what makes the switching dissipate) is taken and rebuilt from all frames; the Einstein crystal if the
+    phonons cannot be built.
+    ``info`` holds both standard deviations whatever the choice (``None``: not enough frames to build the phonons from half)."""
     if kind not in REFERENCES:
         raise ValueError(f"ti.reference = {kind!r}: choose from {REFERENCES}")
     pos, forces, epot = np.asarray(pos, float), np.asarray(forces, float), np.asarray(epot, float)
@@ -273,13 +290,24 @@ def choose_reference(pos, forces, epot, masses_amu, symbols, reps, T: float, kin
     info = {"requested": kind, "sd_einstein_kT": spread(fit_einstein_reference(pos[:h], masses_amu, symbols, T)),
             "sd_phonons_kT": None, "n_modes_raised": 0, "note": ""}
     ref = einstein
-    if kind != "einstein":
+    if kind == "phonons":
+        try:
+            ref = fit_phonon_reference(pos, forces, masses_amu, reps, T)
+            ref.frequencies_meV()                              # positive, with three translations - or no reference
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            raise ValueError(f"no phonon reference: {exc} (more ti.equil_steps, or ti.reference = 'einstein')") from exc
+        info["n_modes_raised"] = ref.n_raised
+        try:
+            info["sd_phonons_kT"] = spread(fit_phonon_reference(pos[:h], forces[:h], masses_amu, reps, T))
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            info["note"] = f"quality of the phonons not measured on unseen frames: {exc}"
+    elif kind == "auto":
         try:
             info["sd_phonons_kT"] = spread(fit_phonon_reference(pos[:h], forces[:h], masses_amu, reps, T))
             phonons = fit_phonon_reference(pos, forces, masses_amu, reps, T)
             phonons.frequencies_meV()                          # positive, with three translations - or no reference
             info["n_modes_raised"] = phonons.n_raised
-            if kind == "phonons" or info["sd_phonons_kT"] < info["sd_einstein_kT"]:
+            if info["sd_phonons_kT"] < info["sd_einstein_kT"]:
                 ref = phonons
             else:
                 info["note"] = "the phonons were not closer to the potential than the Einstein crystal"
@@ -397,6 +425,12 @@ def classical_harmonic(omega_meV, weight, T) -> np.ndarray:
     return np.array([0.0 if t <= 0 else float((w * KB_MEV * t * np.log(om / (KB_MEV * t))).sum()) * 1e-3 for t in T])
 
 
+def segment_error(T1: float, ex1: float, T2: float, ex2: float, T: float) -> float:
+    """Largest error of G(T) from joining H(T1) and H(T2) with a straight line: the part *ex* beyond the 3 kT of a harmonic crystal may rise
+    anywhere between the two (a superionic transition is a step)."""
+    return 0.5 * abs(ex2 - ex1) * T * (1.0 / T1 - 1.0 / T2)
+
+
 # =================================================================================================================
 # readers (no calculator)
 # =================================================================================================================
@@ -422,11 +456,11 @@ def enthalpy_points(phase) -> tuple[np.ndarray, np.ndarray, list[str]]:
     P = float(fl.get("pressure_GPa", cfg.md.pressure_GPa)) / 160.21766208
     pts: dict[float, float] = {}
     if "enthalpy_eV_per_atom" in e:
-        pts[0.0] = float(e["enthalpy_eV_per_atom"])
+        pts[0.0] = float(e["enthalpy_eV_per_atom"]) + min(0.0, float(fl.get("minimum_below_relaxed_eV_per_atom") or 0.0))      # the minimum it settled in
     if fl.get("H_ref_eV_per_atom") is not None:
-        n = int(fl["n_atoms"])
+        n = int(fl.get("H_n_atoms") or fl["n_atoms"])            # of the run behind <E_pot>: the anchor's NPT or md/<T_ref>K
         pts[float(fl["T_ref_K"])] = enthalpy(n * fl["Epot_mean_eV_per_atom"], n * fl["V_A3_per_atom"], n, float(fl["T_ref_K"]),
-                                             1 if cfg.ti.hydrostatic else 6)
+                                             1 if cfg.ti.hydrostatic and fl.get("H_from", "npt") == "npt" else 6)
     for t in ledger.md_temperatures(phase):
         meta = read_json(os.path.join(phase.md_run(t), "md.json")) or {}
         if str(meta.get("ensemble", "")).upper() != "NPT":
@@ -438,7 +472,8 @@ def enthalpy_points(phase) -> tuple[np.ndarray, np.ndarray, list[str]]:
             notes.append(f"md/{t}K: no thermodynamic averages, skipped")
             continue
         h = enthalpy(th["Epot_eV"]["mean"], th["V_A3"]["mean"], int(meta["n_atoms"]), float(t), 6)
-        pts[float(t)] = h                         # an MD run at T_ref replaces the anchor's shorter average
+        if not (fl.get("annealed") and float(t) == float(fl["T_ref_K"])):
+            pts[float(t)] = h                     # an MD run at T_ref replaces the anchor's shorter average, unless it is of another minimum
     T = np.array(sorted(pts))
     return T, np.array([pts[t] for t in T]), notes
 
@@ -487,6 +522,144 @@ def f_vib_ti_quantum(phase, T) -> np.ndarray:
     T = np.atleast_1d(np.asarray(T, float))
     corr = np.asarray(ha["modes"].f_vib(T), float) - classical_harmonic(om, w, T)
     return f_vib_ti(phase, T) + corr
+
+
+# =================================================================================================================
+# which runs: the anchor's temperature, and the path from it
+# =================================================================================================================
+
+def _moving(phase: PhaseDir, t: float) -> tuple[list[str], list[str], list[str]]:
+    """``(species that diffuse, those that diffuse or have started to hop, all)`` in the MD run at *t*."""
+    from heatup.analyze.trajectory import run_mdstats
+    d = (run_mdstats(phase, float(t)) or {}).get("diffusion") or {}
+    far = [s for s, v in d.items() if v.get("mobile")]
+    return far, [s for s, v in d.items() if v.get("mobile") or (v.get("msd_end_A2") or 0.0) > 0.25 * cfg.analysis.msd_mobile_A2], list(d)
+
+
+def anchor_temperatures(phase) -> tuple[list[float], dict[float, str]]:
+    """``(temperatures to try, highest first; {temperature: why it is not tried})``.  Candidates: ``ti.T_ref``, ``ti.T_ref_lower`` and the
+    MD runs below ``ti.T_ref``.  What diffuses, hops or turns in a run does so at every higher temperature: those are not tried."""
+    from heatup.core import ledger
+    phase = PhaseDir.of(phase)
+    top = float(cfg.ti.T_ref)
+    lower = [float(t) for t in cfg.ti.T_ref_lower if 0 < float(t) < top]
+    runs = {}
+    for t in ledger.md_temperatures(phase):
+        try:
+            runs[float(t)] = _moving(phase, t)[1]                    # a few hops are enough to spoil an anchor
+        except Exception as exc:  # noqa: BLE001 - an unreadable run says nothing
+            log.warning("%s: md/%gK not used to choose the anchor: %s", phase.tag, t, exc)
+    if lower:
+        lower += [t for t, moving in runs.items() if min(lower) < t < top and not moving]
+    all_t = sorted({top, *lower}, reverse=True)
+    hot = {t: m for t, m in runs.items() if m}
+    if not lower or not hot:
+        return all_t, {}
+    first = min(hot)
+    keep = [t for t in all_t if t < first] or [all_t[-1]]
+    return keep, {t: f"{', '.join(hot[first])} already moves in md/{first:g}K" for t in all_t if t not in keep}
+
+
+def hot_runs(phase) -> list[float]:
+    """MD temperatures of the phase at which some species diffuses, hops or turns."""
+    from heatup.core import ledger
+    phase = PhaseDir.of(phase)
+    out = []
+    for t in ledger.md_temperatures(phase):
+        try:
+            if _moving(phase, t)[1]:
+                out.append(float(t))
+        except Exception:  # noqa: BLE001, S112 - an unreadable run says nothing
+            continue
+    return out
+
+
+def untried_temperatures(phase) -> list[float]:
+    """Lower temperatures that an INVALID anchor on disk has not been tried at ([] for a valid one); all of them if it was never annealed."""
+    fl = load_frenkel_ladd(phase)
+    if not fl or fl.get("valid", False):
+        return []
+    if cfg.ti.anneal_steps and not fl.get("annealed"):
+        return anchor_temperatures(phase)[0]
+    tried = {float(x["T_K"]) for x in fl.get("tried", [])} | {float(fl.get("T_ref_K", 0.0))}
+    return [t for t in anchor_temperatures(phase)[0] if t not in tried]
+
+
+def _path(phase, T: float) -> tuple[float, np.ndarray, np.ndarray] | None:
+    """``(T_ref, T, H - 3 kT)`` of the points G(T) is integrated over, from the anchor to the first one at or beyond *T*."""
+    fl = load_frenkel_ladd(phase)
+    if not fl or not fl.get("valid", False):
+        return None
+    Tn, Hn, _ = enthalpy_points(phase)
+    T0 = float(fl["T_ref_K"])
+    if T >= T0:
+        above = Tn[Tn >= T - 1.0]
+        w = (Tn >= T0) & (Tn <= (above.min() if above.size else Tn.max()))
+    else:
+        below = Tn[Tn <= T + 1.0]
+        w = (Tn <= T0) & (Tn >= (below.max() if below.size else Tn.min()))
+    return T0, Tn[w], (Hn - 3.0 * KB_EV * Tn)[w]
+
+
+def path_error(phase, T: float) -> list[tuple[float, float, float]]:
+    """``[(T1, T2, error in eV/atom at T)]`` for every interval between the runs from the anchor to *T* (:func:`segment_error`)."""
+    p = _path(phase, T)
+    if p is None or T <= 0:
+        return []
+    T0, t, ex = p
+    lo, hi = min(T, T0), max(T, T0)                            # only the part of an interval that is really integrated
+    return [(float(a), float(b), segment_error(max(a, lo), x, min(b, hi), y, T)) for a, b, x, y in zip(t[:-1], t[1:], ex[:-1], ex[1:])
+            if min(b, hi) > max(a, lo)]
+
+
+def missing_temperatures(phase, T: float, min_gap: float = 50.0) -> list[float]:
+    """MD temperatures to add for *T*: *T* itself if the runs end below it, else the middle of the intervals that make the integration
+    uncertain by more than ``ti.max_path_error_eV`` in all.  [] when nothing is missing or the anchor is not there."""
+    p = _path(phase, T)
+    if p is None:
+        return []
+    if p[1].max() < T - 1.0:
+        return [float(T)]
+    seg = sorted(path_error(phase, T), key=lambda x: -x[2])
+    left, out = sum(e for *_, e in seg), []
+    for a, b, e in seg:
+        if left <= cfg.ti.max_path_error_eV:
+            break
+        if b - a >= 2 * min_gap and a > 0 and e > 0.1 * cfg.ti.max_path_error_eV:
+            out.append(float(10 * round(0.05 * (a + b))))
+            left -= 0.5 * e
+    return sorted(out)
+
+
+def unreliable(phase, T: float) -> list[str]:
+    """Why the TI free energy of *phase* at *T* must not decide anything ([] = it may).  Diffusing ions are no reason: their entropy is in
+    H(T); a melt, a transformed framework and a path that was not followed closely enough are."""
+    from heatup.analyze.hts import _framework_transformed
+    from heatup.analyze.trajectory import run_transition
+    from heatup.core import ledger
+    phase = PhaseDir.of(phase)
+    p = _path(phase, T)
+    if p is None:
+        return ["no valid TI anchor"]
+    out: list[str] = []
+    runs = set(ledger.md_temperatures(phase))
+    for t in p[1]:
+        if int(round(t)) not in runs or T < p[0]:
+            continue
+        far, moving, species = _moving(phase, t)
+        if species and len(far) == len(species):
+            out.append(f"every species diffuses at {t:g} K: molten or decomposed, no longer this crystal")
+            break
+        moved = _framework_transformed(run_transition(phase, float(t)), moving)
+        if moved and t > p[0]:
+            out.append(f"the framework transformed at {t:g} K ({'; '.join(moved)}), on the way from the anchor at {p[0]:g} K: "
+                       "G is right only if that is reversible")
+            break
+    err = path_error(phase, T)
+    if sum(e for *_, e in err) > cfg.ti.max_path_error_eV:
+        a, b, e = max(err, key=lambda x: x[2])
+        out.append(f"the MD runs between {a:g} and {b:g} K are too far apart to integrate H(T) (+-{1e3 * sum(x[2] for x in err):.0f} meV/atom): add one in between")
+    return out
 
 
 def flags(phase, T, model: str = "ti") -> list[str]:

@@ -314,10 +314,15 @@ def diff(phase, step: str, T: float | None = None, calc: bool = True) -> dict:
     for k, v in fingerprint(step, phase.material, calc).items():
         if step == "md" and k == "md.n_steps" and (sf.get(k) or 0) > v:
             continue                                         # a run that was continued (extend_md) is the same run, only longer
-        if k == "ti.reference" and k not in sf and v != "phonons":
+        if k == "ti.reference" and k not in sf:
             continue                                         # anchors of earlier versions (Einstein crystal): the same free energy
         if sf.get(k) != v and not (step == "md" and k in _MD_CELL_SIZE and _same_md_cell(phase, T)):
             diffs[k] = (sf.get(k), v)
+    if step == "frenkel_ladd" and not diffs:
+        from heatup.analyze.ti import untried_temperatures
+        rest = untried_temperatures(phase)
+        if rest:                                             # an invalid anchor is no last word while a lower temperature is left
+            diffs["ti.T_ref_lower"] = ("not tried", rest)
     for p in spec.inputs(phase, T):
         name = os.path.basename(p)
         if saved.get("inputs", {}).get(name) != file_hash(p):
