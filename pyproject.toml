@@ -8,7 +8,7 @@ version = "0.5.0"
 description = "Temperature-aware thermodynamic and mechano-elastic stability screening with machine-learning potentials"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy", "scipy", "ase>=3.23", "phonopy>=2.20", "pymatgen", "spglib", "matplotlib"]
+dependencies = ["numpy", "scipy", "ase>=3.23", "phonopy>=2.20", "pymatgen", "spglib", "moyopy", "matplotlib"]
 
 [project.optional-dependencies]
 mace = ["mace-torch"]

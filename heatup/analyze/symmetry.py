@@ -8,7 +8,7 @@ noise of a finite run.  One fixed tolerance either finds P1 everywhere or invent
 1. species without a mean site (diffusing ions, ligands of groups that turn) are left out: the result is then the space group of the FRAMEWORK,
    and ``atoms`` says of which species;
 2. the noise is measured: rms change of the mean positions between the two halves of the run;
-3. candidate groups come from spglib at several tolerances, plus the group of the starting structure; the most symmetric one whose operations
+3. candidate groups come from moyopy at several tolerances, plus the group of the starting structure; the most symmetric one whose operations
    map the mean structure onto itself within ``2.5 x noise + 0.03 A`` (rms, worst operation) is taken;
 4. the relaxed starting structure is judged with the SAME limit (``start_same_limit``): some relaxed structures are a distorted version of a
    more symmetric one by less than the noise.  ``changed`` compares these two, so a loose limit alone is never reported as a transition.
@@ -19,19 +19,30 @@ from __future__ import annotations
 
 import numpy as np
 
-TOLERANCES_A = (0.02, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6)       # spglib, only to propose candidates
+TOLERANCES_A = (0.02, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6)       # moyopy, only to propose candidates
 NOISE_FACTOR, FLOOR_A = 2.5, 0.03
 UNSURE_A = 0.25                                                             # a limit above this cannot tell small distortions apart
 DRIFT_A, SPREAD_A = 0.5, 1.0                                                # a species has no mean site beyond these
 MAX_OPS, MAX_FRAMES = 96, 400
-TOL_PER_LIMIT = 3.0                                                         # spglib tolerances above this x limit propose nothing that would pass
+TOL_PER_LIMIT = 3.0                                                         # tolerances above this x limit propose nothing that would pass
 
 
 def _dataset(cell, x, numbers, tol):
+    """Space group and operations that a structure has within *tol*, or None.
+
+    moyopy, not spglib: in the mean structure of a run that transformed halfway, spglib finds hundreds of translations that almost hold but
+    form no group, and repeats its search for the primitive cell for minutes to hours (800 Ti atoms that crystallised: 7 min, then P-1
+    instead of P6_3/mmc).  Operations that do not fit the supercell are not returned, so ``mismatch`` cannot test them."""
+    import logging
+
+    import moyopy                                                           # outside the try: a missing package must not look like P1
     import spglib
+    logging.getLogger("moyo").setLevel(logging.ERROR)                       # it warns about those operations at every call
     try:
-        return spglib.get_symmetry_dataset((cell, x % 1.0, numbers), symprec=tol)
-    except Exception:  # noqa: BLE001 - spglib gives up on some tolerances
+        d = moyopy.MoyoDataset(moyopy.Cell(np.asarray(cell, float).tolist(), (x % 1.0).tolist(), [int(z) for z in numbers]), symprec=tol)
+        return {"rotations": np.array(d.operations.rotations), "translations": np.array(d.operations.translations),
+                "number": d.number, "international": spglib.get_spacegroup_type(d.hall_number).international_short}
+    except Exception:  # noqa: BLE001 - moyopy gives up on some tolerances
         return None
 
 
@@ -60,9 +71,9 @@ def mismatch(x, cell, numbers, rotations, translations) -> float:
 
 
 def best_group(x, cell, numbers, limit: float, extra=()) -> dict:
-    """Most symmetric space group that the structure has within *limit* (A, rms).  *extra*: spglib datasets to try as well."""
+    """Most symmetric space group that the structure has within *limit* (A, rms).  *extra*: results of ``_dataset`` to try as well."""
     best = {"symbol": "P1", "number": 1, "n_ops": 1, "mismatch_A": 0.0}
-    # loose tolerances on a noisy structure of many equal atoms can keep spglib busy for hours: only those that can matter are tried
+    # only the tolerances that can matter are tried
     tolerances = [t for t in TOLERANCES_A if t <= max(TOL_PER_LIMIT * limit, 0.05)]
     for d in [*(_dataset(cell, x, numbers, t) for t in tolerances), *extra]:
         if d is None or len(_get(d, "rotations")) <= best["n_ops"]:
